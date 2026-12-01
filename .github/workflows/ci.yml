@@ -1,0 +1,55 @@
+name: AgentLens V1 CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  java:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Run Java unit and security tests
+        run: mvn -f apps/core-api/pom.xml test -DexcludedGroups=integration
+      - name: Run Java PostgreSQL & RabbitMQ integration tests
+        run: mvn -f apps/core-api/pom.xml test -Dgroups=integration
+
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Install Python services
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -e "apps/intelligence[dev]"
+          .venv/bin/pip install -e "apps/specialist[dev]"
+      - name: Run intelligence, specialist, and benchmark suites
+        run: |
+          .venv/bin/pytest -v apps/intelligence/tests
+          .venv/bin/pytest -v apps/specialist/tests
+          PYTHONPATH=apps/intelligence/src:apps/specialist/src .venv/bin/python benchmarks/run_eval.py
+
+  dashboard:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build and test dashboard
+        run: |
+          npm --prefix apps/dashboard ci
+          npm --prefix apps/dashboard run build
+          npm --prefix apps/dashboard test

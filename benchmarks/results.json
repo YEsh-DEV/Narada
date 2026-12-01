@@ -1,0 +1,29 @@
+{
+  "deterministic": {
+    "total": 20,
+    "passed": 17,
+    "accuracy": 0.85,
+    "heldout_total": 15,
+    "heldout_accuracy": 0.8667,
+    "reference_verified_rate": 1.0,
+    "avg_latency_ms": 16.24
+  },
+  "single_agent": {
+    "total": 20,
+    "passed": 17,
+    "accuracy": 0.85,
+    "heldout_total": 15,
+    "heldout_accuracy": 0.8667,
+    "reference_verified_rate": 1.0,
+    "avg_latency_ms": 12.53
+  },
+  "multi_agent": {
+    "total": 20,
+    "passed": 19,
+    "accuracy": 0.95,
+    "heldout_total": 15,
+    "heldout_accuracy": 0.9333,
+    "reference_verified_rate": 1.0,
+    "avg_latency_ms": 13.55
+  }
+}

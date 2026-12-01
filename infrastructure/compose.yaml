@@ -1,0 +1,130 @@
+name: agentlens-v1
+services:
+  postgres:
+    image: postgres:18.7-bookworm
+    environment:
+      POSTGRES_DB: narada
+      POSTGRES_USER: narada
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the local environment}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    networks: [backend]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U narada -d narada']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4.4.1-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: narada
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in the local environment}
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    networks: [backend]
+    healthcheck:
+      test: [CMD, rabbitmq-diagnostics, -q, ping]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  core-api:
+    build:
+      context: ../apps/core-api
+    environment:
+      DATABASE_URL: jdbc:postgresql://postgres:5432/narada
+      DATABASE_USER: narada
+      DATABASE_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: narada
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD}
+      AGENTLENS_RABBIT_ENABLED: ${AGENTLENS_RABBIT_ENABLED:-true}
+      AGENTLENS_INTERNAL_BEARER_SECRET: ${AGENTLENS_INTERNAL_BEARER_SECRET:?Set AGENTLENS_INTERNAL_BEARER_SECRET}
+      AGENTLENS_INTELLIGENCE_URL: http://intelligence:8000/internal/v1/coordinator/investigations
+      AGENTLENS_WEBHOOK_SECRET: ${AGENTLENS_WEBHOOK_SECRET:-}
+      AGENTLENS_GIT_ALLOWED_ROOTS: /repos
+      AGENTLENS_BOOTSTRAP_USER: ${AGENTLENS_BOOTSTRAP_USER:-admin}
+      AGENTLENS_BOOTSTRAP_HASH: ${AGENTLENS_BOOTSTRAP_HASH:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      BIND_ADDRESS: 0.0.0.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks: [backend, frontend]
+    healthcheck:
+      test: [CMD-SHELL, 'wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1']
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  intelligence:
+    build:
+      context: ../apps/intelligence
+    environment:
+      AGENTLENS_INTERNAL_BEARER_SECRET: ${AGENTLENS_INTERNAL_BEARER_SECRET:?Set AGENTLENS_INTERNAL_BEARER_SECRET}
+      AGENTLENS_EVIDENCE_GATEWAY_URL: http://core-api:8080/internal/v1/evidence/query
+      AGENTLENS_SPECIALIST_URL: http://specialist:8001
+      AGENTLENS_SPECIALIST_BEARER_SECRET: ${AGENTLENS_SPECIALIST_BEARER_SECRET:-}
+    networks: [backend]
+    healthcheck:
+      test: [CMD-SHELL, 'python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8000/healthz\")"']
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  specialist:
+    build:
+      context: ../apps/specialist
+    environment:
+      AGENTLENS_SPECIALIST_BEARER_SECRET: ${AGENTLENS_SPECIALIST_BEARER_SECRET:?Set AGENTLENS_SPECIALIST_BEARER_SECRET}
+      AGENTLENS_INTERNAL_BEARER_SECRET: ${AGENTLENS_INTERNAL_BEARER_SECRET:?Set AGENTLENS_INTERNAL_BEARER_SECRET}
+      AGENTLENS_EVIDENCE_GATEWAY_URL: http://core-api:8080/internal/v1/evidence/query
+    networks: [backend]
+    healthcheck:
+      test: [CMD-SHELL, 'python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8001/healthz\")"']
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  dashboard:
+    build:
+      context: ../apps/dashboard
+    ports:
+      - "127.0.0.1:3000:8080"
+    depends_on:
+      core-api:
+        condition: service_healthy
+    networks: [frontend]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    profiles: [demo]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    networks: [backend]
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.4.2
+    profiles: [demo]
+    networks: [backend]
+    restart: unless-stopped
+
+networks:
+  backend:
+    internal: true
+  frontend:
+
+volumes:
+  postgres-data:
+  rabbitmq-data:

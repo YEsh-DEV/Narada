@@ -1,0 +1,7 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: paycore-stub
+    static_configs:
+      - targets: ['paycore-stub:8090']
