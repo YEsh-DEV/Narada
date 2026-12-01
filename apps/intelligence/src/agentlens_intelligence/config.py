@@ -1,9 +1,10 @@
-"""Runtime configuration for the AgentLens G0 intelligence fixture."""
+"""Runtime configuration for the AgentLens intelligence service."""
 
 from dataclasses import dataclass
 import os
 
 DEFAULT_MAX_BODY_BYTES = 16_384
+DEFAULT_MAX_TOKEN_LENGTH = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -12,12 +13,36 @@ class Settings:
 
     internal_bearer_secret: str | None = None
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
+    max_token_length: int = DEFAULT_MAX_TOKEN_LENGTH
+    gateway_url: str = "http://127.0.0.1:8080/internal/v1/evidence/query"
+    specialist_url: str | None = None
+    specialist_bearer_secret: str | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
         """Load settings from process environment variables."""
-        secret = os.environ.get("AGENTLENS_INTERNAL_BEARER_SECRET", "").strip() or None
-        max_body_bytes = int(os.environ.get("AGENTLENS_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES))
-        if not 256 <= max_body_bytes <= 1_048_576:
-            raise ValueError("AGENTLENS_MAX_BODY_BYTES must be between 256 and 1048576")
-        return cls(internal_bearer_secret=secret, max_body_bytes=max_body_bytes)
+        raw_secret = os.environ.get("AGENTLENS_INTERNAL_BEARER_SECRET")
+        secret = raw_secret.strip() if raw_secret and raw_secret.strip() else None
+
+        raw_max_bytes = os.environ.get("AGENTLENS_MAX_BODY_BYTES")
+        max_body_bytes = DEFAULT_MAX_BODY_BYTES
+        if raw_max_bytes is not None:
+            parsed = int(raw_max_bytes)
+            if parsed < 256 or parsed > 1_048_576:
+                raise ValueError("AGENTLENS_MAX_BODY_BYTES must be between 256 and 1048576")
+            max_body_bytes = parsed
+
+        gateway_url = os.environ.get(
+            "AGENTLENS_EVIDENCE_GATEWAY_URL",
+            "http://127.0.0.1:8080/internal/v1/evidence/query",
+        ).strip()
+        specialist_url = os.environ.get("AGENTLENS_SPECIALIST_URL", "").strip() or None
+        specialist_secret = os.environ.get("AGENTLENS_SPECIALIST_BEARER_SECRET", "").strip() or None
+
+        return cls(
+            internal_bearer_secret=secret,
+            max_body_bytes=max_body_bytes,
+            gateway_url=gateway_url,
+            specialist_url=specialist_url,
+            specialist_bearer_secret=specialist_secret,
+        )

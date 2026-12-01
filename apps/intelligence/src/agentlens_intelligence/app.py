@@ -2,13 +2,14 @@
 
 from typing import Any
 
-from fastapi import Depends, FastAPI, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from agentlens_intelligence.auth import require_internal_bearer
+from agentlens_intelligence.auth import get_settings, require_internal_bearer
 from agentlens_intelligence.config import Settings
+from agentlens_intelligence.coordinator import CoordinatorRequest, CoordinatorResponse, run_investigation
 from agentlens_intelligence.schemas import (
     FIXTURE_LABEL,
     InvestigationFixtureRequest,
@@ -122,6 +123,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         payload: InvestigationFixtureRequest,
     ) -> InvestigationFixtureResponse:
         return build_deterministic_fixture_response(payload)
+
+    @application.post(
+        "/internal/v1/coordinator/investigations",
+        response_model=CoordinatorResponse,
+        dependencies=[Depends(require_internal_bearer)],
+    )
+    async def run_live_coordinator(
+        payload: CoordinatorRequest,
+        cfg: Settings = Depends(get_settings),
+    ) -> CoordinatorResponse:
+        if not cfg.internal_bearer_secret:
+            raise HTTPException(status_code=503, detail="Gateway credential unavailable")
+        return await run_investigation(
+            payload,
+            gateway_url=cfg.gateway_url,
+            gateway_secret=cfg.internal_bearer_secret,
+            specialist_url=cfg.specialist_url,
+            specialist_secret=cfg.specialist_bearer_secret,
+        )
 
     return application
 
