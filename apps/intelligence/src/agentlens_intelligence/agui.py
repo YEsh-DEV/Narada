@@ -7,6 +7,7 @@ from ag_ui.core import (
     RunErrorEvent,
     RunFinishedEvent,
     RunStartedEvent,
+    StateSnapshotEvent,
     StepFinishedEvent,
     StepStartedEvent,
 )
@@ -41,6 +42,10 @@ class AgUiProgressTracker:
     def finish_run(self, result: dict[str, Any]) -> None:
         ev = RunFinishedEvent(thread_id=self._thread_id, run_id=self._run_id, result=result, timestamp=self._ts())
         self._events.append({"event_type": "RUN_FINISHED", "payload": ev.model_dump(mode="json", exclude_none=True)})
+
+    def emit_snapshot(self, snapshot: dict[str, Any]) -> None:
+        ev = StateSnapshotEvent(snapshot=snapshot, timestamp=self._ts())
+        self._events.append({"event_type": "STATE_SNAPSHOT", "payload": ev.model_dump(mode="json", exclude_none=True)})
 
     def error_run(self, message: str, code: str = "EXECUTION_ERROR") -> None:
         ev = RunErrorEvent(message=message[:256], code=code, timestamp=self._ts())

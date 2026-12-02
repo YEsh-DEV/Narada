@@ -57,4 +57,32 @@ class A2aSpecialistClient:
                 headers={"Authorization": f"Bearer {self._secret}"},
             )
             resp.raise_for_status()
-            return resp.json()
+            data = resp.json()
+            # Validate returned protobuf Task fields cleanly (ignoring extension 'evidence' payload)
+            task_copy = {k: v for k, v in data.items() if k != "evidence"}
+            ParseDict(task_copy, at.Task())
+            return data
+
+    async def get_task(self, task_id: str) -> dict[str, Any]:
+        async with httpx.AsyncClient(timeout=4.0, trust_env=False, transport=self._transport) as client:
+            resp = await client.get(
+                f"{self._base_url}/a2a/v1/tasks/{task_id}",
+                headers={"Authorization": f"Bearer {self._secret}"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            task_copy = {k: v for k, v in data.items() if k != "evidence"}
+            ParseDict(task_copy, at.Task())
+            return data
+
+    async def cancel_task(self, task_id: str) -> dict[str, Any]:
+        async with httpx.AsyncClient(timeout=4.0, trust_env=False, transport=self._transport) as client:
+            resp = await client.post(
+                f"{self._base_url}/a2a/v1/tasks/{task_id}/cancel",
+                headers={"Authorization": f"Bearer {self._secret}"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            task_copy = {k: v for k, v in data.items() if k != "evidence"}
+            ParseDict(task_copy, at.Task())
+            return data

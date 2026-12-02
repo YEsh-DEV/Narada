@@ -65,3 +65,25 @@ def test_a2a_task_calls_gateway_with_narrower_source_scope() -> None:
 
     fetched = client.get(f"/a2a/v1/tasks/{body['id']}", headers={"Authorization": f"Bearer {SPEC_SECRET}"})
     assert fetched.status_code == 200
+
+    canceled = client.post(f"/a2a/v1/tasks/{body['id']}/cancel", headers={"Authorization": f"Bearer {SPEC_SECRET}"})
+    assert canceled.status_code == 200
+    assert canceled.json()["status"]["state"] == "TASK_STATE_CANCELED"
+
+
+def test_a2a_task_returns_failed_state_when_gateway_denies() -> None:
+    app = create_specialist_app(
+        SpecialistSettings(bearer_secret=SPEC_SECRET, gateway_secret=GW_SECRET),
+        transport=httpx.MockTransport(lambda _req: httpx.Response(403, json={"error": "denied"})),
+    )
+    client = TestClient(app)
+    resp = client.post(
+        "/a2a/v1/tasks/send",
+        headers={"Authorization": f"Bearer {SPEC_SECRET}"},
+        json={
+            "message": {"messageId": "m-2", "role": "ROLE_USER", "parts": [{"text": "Inspect secret"}]},
+            "metadata": {"project_id": "p", "job_id": "j", "lease_epoch": 1, "path": "config.yaml", "question": "q"},
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["status"]["state"] == "TASK_STATE_FAILED"

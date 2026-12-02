@@ -8,7 +8,9 @@ import time
 from typing import Any, AsyncIterator
 
 import httpx
-from mcp import ClientSession
+from langchain_core.tools import StructuredTool
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 from mcp.server.mcpserver import MCPServer
 from mcp.shared.memory import create_client_server_memory_streams
 
@@ -155,3 +157,131 @@ async def open_mcp_client_session(mcp: MCPServer) -> AsyncIterator[ClientSession
                 await server_task
             except BaseException:
                 pass
+
+
+@asynccontextmanager
+async def open_stdio_mcp_session(params: StdioServerParameters) -> AsyncIterator[ClientSession]:
+    """Connect a real MCP ClientSession to an independent subprocess MCP server over stdio pipes."""
+    async with stdio_client(params) as (c_read, c_write):
+        async with ClientSession(c_read, c_write) as session:
+            await session.initialize()
+            yield session
+
+
+def build_langchain_mcp_tools(
+    session: ClientSession,
+    permitted_classes: list[str],
+    budget: ExecutionBudget,
+    *,
+    scope: JobScope,
+    specialist_client: Any | None = None,
+    multi_agent: bool = False,
+) -> list[StructuredTool]:
+    """Expose only policy-permitted read-only MCP evidence tools (and A2A specialist) to Deep Agents."""
+    allowed = set(permitted_classes)
+
+    async def _invoke(name: str, args: dict[str, Any] | None = None) -> str:
+        budget.check_remaining()
+        res = await session.call_tool(name, args or {})
+        if getattr(res, "is_error", False):
+            return json.dumps({"error": f"Tool {name} denied or unavailable"})
+        parts = [getattr(c, "text", str(c)) for c in (getattr(res, "content", None) or [])]
+        return "\n".join(parts) if parts else "{}"
+
+    async def get_incident_tool() -> str:
+        """Fetch scoped incident metadata for this investigation."""
+        return await _invoke("get_incident")
+
+    async def get_metric_window_tool(template: str = "error_rate") -> str:
+        """Query allowlisted Prometheus window ('up', 'error_rate', or 'latency_p95')."""
+        return await _invoke("get_metric_window", {"template": template})
+
+    async def get_deployment_tool() -> str:
+        """Fetch immutable deployment commit SHA and provenance."""
+        return await _invoke("get_deployment")
+
+    async def get_agent_run_tool() -> str:
+        """Fetch bounded metadata-only agent run summary."""
+        return await _invoke("get_agent_run")
+
+    tools: list[StructuredTool] = [
+        StructuredTool.from_function(coroutine=get_incident_tool, name="get_incident", description="Fetch scoped incident metadata."),
+        StructuredTool.from_function(coroutine=get_metric_window_tool, name="get_metric_window", description="Query Prometheus template: up, error_rate, or latency_p95."),
+        StructuredTool.from_function(coroutine=get_deployment_tool, name="get_deployment", description="Fetch deployed commit SHA and provenance."),
+        StructuredTool.from_function(coroutine=get_agent_run_tool, name="get_agent_run", description="Fetch agent tool-call run summary."),
+    ]
+
+    if "logs" in allowed:
+        async def get_log_excerpt_tool(limit: int = 20) -> str:
+            """Fetch redacted bounded Loki log excerpt."""
+            return await _invoke("get_log_excerpt", {"limit": max(1, min(int(limit), 50))})
+
+        tools.append(StructuredTool.from_function(
+            coroutine=get_log_excerpt_tool,
+            name="get_log_excerpt",
+            description="Fetch bounded redacted Loki logs for this service.",
+        ))
+
+    if "source" in allowed:
+        async def read_revision_file_tool(path: str) -> str:
+            """Read an allowlisted file from the pinned deployed commit SHA."""
+            return await _invoke("read_revision_file", {"path": path})
+
+        tools.append(StructuredTool.from_function(
+            coroutine=read_revision_file_tool,
+            name="read_revision_file",
+            description="Read a file at the deployed commit SHA.",
+        ))
+
+        if multi_agent and specialist_client is not None:
+            async def delegate_revision_specialist_tool(path: str, question: str) -> str:
+                """Ask the remote A2A specialist to inspect a pinned revision file."""
+                budget.check_remaining()
+                budget.calls_made += 1
+                await specialist_client.fetch_card()
+                task = await specialist_client.ask_revision_file(
+                    scope.project_id, scope.job_id, scope.lease_epoch, path, question[:256]
+                )
+                ev_meta = task.get("evidence")
+                if isinstance(ev_meta, dict) and ev_meta.get("evidence_id"):
+                    ev = Evidence(
+                        id=str(ev_meta["evidence_id"]),
+                        scope=scope,
+                        classification="source",
+                        content=str(ev_meta.get("excerpt", ""))[:4096],
+                        complete=bool(ev_meta.get("complete", False)),
+                        provenance=str(ev_meta.get("provenance", "a2a:specialist")),
+                    )
+                    candidate = [*budget.collected, ev]
+                    validate_evidence(scope, candidate)
+                    budget.collected = candidate
+                return json.dumps({
+                    "task_id": task.get("id"),
+                    "status": task.get("status"),
+                    "evidence": ev_meta,
+                })
+
+            tools.append(StructuredTool.from_function(
+                coroutine=delegate_revision_specialist_tool,
+                name="delegate_revision_specialist",
+                description="Delegate pinned Git file inspection to the remote A2A specialist.",
+            ))
+
+    return tools
+
+
+if __name__ == "__main__":
+    import os
+    _scope = JobScope(
+        job_id=os.environ.get("MCP_JOB_ID", "stdio-job"),
+        project_id=os.environ.get("MCP_PROJECT_ID", "stdio-project"),
+        service_id=os.environ.get("MCP_SERVICE_ID", "stdio-service"),
+        environment=os.environ.get("MCP_ENV", "staging"),
+        lease_epoch=int(os.environ.get("MCP_LEASE_EPOCH", "1")),
+    )
+    _gw = EvidenceGatewayClient(
+        os.environ.get("AGENTLENS_EVIDENCE_GATEWAY_URL", "http://127.0.0.1:8080/internal/v1/evidence/query"),
+        os.environ.get("AGENTLENS_INTERNAL_BEARER_SECRET", ""),
+    )
+    _srv = build_mcp_server(_gw, _scope, ExecutionBudget())
+    _srv.run(transport="stdio")

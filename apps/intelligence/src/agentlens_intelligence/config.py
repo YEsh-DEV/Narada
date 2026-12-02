@@ -2,6 +2,9 @@
 
 from dataclasses import dataclass
 import os
+from pydantic import SecretStr
+
+from agentlens_intelligence.providers import ProviderConfig
 
 DEFAULT_MAX_BODY_BYTES = 16_384
 DEFAULT_MAX_TOKEN_LENGTH = 512
@@ -17,6 +20,7 @@ class Settings:
     gateway_url: str = "http://127.0.0.1:8080/internal/v1/evidence/query"
     specialist_url: str | None = None
     specialist_bearer_secret: str | None = None
+    default_provider_config: ProviderConfig | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -39,10 +43,31 @@ class Settings:
         specialist_url = os.environ.get("AGENTLENS_SPECIALIST_URL", "").strip() or None
         specialist_secret = os.environ.get("AGENTLENS_SPECIALIST_BEARER_SECRET", "").strip() or None
 
+        default_provider_config: ProviderConfig | None = None
+        llm_provider = os.environ.get("AGENTLENS_LLM_PROVIDER", "").strip().lower()
+        llm_model = os.environ.get("AGENTLENS_LLM_MODEL", "").strip()
+        if llm_provider in {"ollama", "openai"} and llm_model:
+            llm_endpoint = os.environ.get(
+                "AGENTLENS_LLM_ENDPOINT",
+                "https://api.openai.com/v1" if llm_provider == "openai" else "http://127.0.0.1:11434",
+            ).strip()
+            hosted_approved = os.environ.get("AGENTLENS_LLM_HOSTED_EGRESS_APPROVED", "false").lower() == "true"
+            api_key_val = os.environ.get("OPENAI_API_KEY", "").strip() or None
+            raw_classes = [c.strip() for c in os.environ.get("AGENTLENS_LLM_PERMITTED_CLASSES", "metadata").split(",") if c.strip()]
+            default_provider_config = ProviderConfig(
+                provider=llm_provider,  # type: ignore[arg-type]
+                model=llm_model,
+                endpoint=llm_endpoint,
+                api_key=SecretStr(api_key_val) if api_key_val else None,
+                hosted_egress_approved=hosted_approved,
+                permitted_classes=frozenset(raw_classes or ["metadata"]),  # type: ignore[arg-type]
+            )
+
         return cls(
             internal_bearer_secret=secret,
             max_body_bytes=max_body_bytes,
             gateway_url=gateway_url,
             specialist_url=specialist_url,
             specialist_bearer_secret=specialist_secret,
+            default_provider_config=default_provider_config,
         )

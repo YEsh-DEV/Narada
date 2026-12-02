@@ -10,6 +10,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from agentlens_intelligence.auth import get_settings, require_internal_bearer
 from agentlens_intelligence.config import Settings
 from agentlens_intelligence.coordinator import CoordinatorRequest, CoordinatorResponse, run_investigation
+from agentlens_intelligence.qualification import QualificationReport, qualify_provider
 from agentlens_intelligence.schemas import (
     FIXTURE_LABEL,
     InvestigationFixtureRequest,
@@ -135,13 +136,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> CoordinatorResponse:
         if not cfg.internal_bearer_secret:
             raise HTTPException(status_code=503, detail="Gateway credential unavailable")
+        effective_payload = payload
+        if payload.mode != "deterministic" and payload.provider_config is None and cfg.default_provider_config is not None:
+            effective_payload = payload.model_copy(update={"provider_config": cfg.default_provider_config})
         return await run_investigation(
-            payload,
+            effective_payload,
             gateway_url=cfg.gateway_url,
             gateway_secret=cfg.internal_bearer_secret,
             specialist_url=cfg.specialist_url,
             specialist_secret=cfg.specialist_bearer_secret,
         )
+
+    @application.post(
+        "/internal/v1/providers/qualify",
+        response_model=QualificationReport,
+        dependencies=[Depends(require_internal_bearer)],
+    )
+    async def run_provider_qualification(
+        cfg: Settings = Depends(get_settings),
+    ) -> QualificationReport:
+        if cfg.default_provider_config is None:
+            raise HTTPException(status_code=503, detail="No live LLM provider configured")
+        rep = await qualify_provider(cfg.default_provider_config)
+        if not rep.qualified:
+            raise HTTPException(status_code=503, detail=rep.model_dump(mode="json"))
+        return rep
 
     return application
 
