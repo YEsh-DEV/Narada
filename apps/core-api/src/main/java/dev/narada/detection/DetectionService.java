@@ -3,9 +3,14 @@ package dev.narada.detection;
 import dev.narada.identity.AuditService;
 import dev.narada.incidents.IncidentStore;
 import dev.narada.registry.RegistryStore;
+import java.sql.Timestamp;
+import java.time.Clock;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -22,15 +27,36 @@ public class DetectionService {
     private final IncidentStore incidents;
     private final RegistryStore registry;
     private final AuditService audit;
+    private final Clock clock;
+    private final long maxObservationAgeSeconds;
 
     public DetectionService(
             JdbcTemplate jdbc, DetectionRules rules, IncidentStore incidents,
             RegistryStore registry, AuditService audit) {
+        this(jdbc, rules, incidents, registry, audit, Clock.systemUTC(), 300L);
+    }
+
+    @Autowired
+    public DetectionService(
+            JdbcTemplate jdbc,
+            DetectionRules rules,
+            IncidentStore incidents,
+            RegistryStore registry,
+            AuditService audit,
+            @Value("${agentlens.detection.max-observation-age-seconds:300}") long maxObservationAgeSeconds) {
+        this(jdbc, rules, incidents, registry, audit, Clock.systemUTC(), maxObservationAgeSeconds);
+    }
+
+    public DetectionService(
+            JdbcTemplate jdbc, DetectionRules rules, IncidentStore incidents,
+            RegistryStore registry, AuditService audit, Clock clock, long maxObservationAgeSeconds) {
         this.jdbc = jdbc;
         this.rules = rules;
         this.incidents = incidents;
         this.registry = registry;
         this.audit = audit;
+        this.clock = clock == null ? Clock.systemUTC() : clock;
+        this.maxObservationAgeSeconds = Math.max(10L, maxObservationAgeSeconds);
     }
 
     public record RuleRecord(UUID id, UUID projectId, UUID serviceId, String environment,
@@ -123,14 +149,22 @@ public class DetectionService {
     public void recordObservation(
             UUID projectId, UUID serviceId, String environment, String sourceKind,
             String status, Double value, Map<String, Object> detail) {
+        recordObservation(projectId, serviceId, environment, sourceKind, status, value, detail, clock.instant());
+    }
+
+    public void recordObservation(
+            UUID projectId, UUID serviceId, String environment, String sourceKind,
+            String status, Double value, Map<String, Object> detail, Instant observedAt) {
         registry.requireServiceExists(projectId, serviceId, environment);
+        Instant effectiveTs = observedAt == null ? clock.instant() : observedAt;
         jdbc.update(
                 """
-                INSERT INTO observations(id, project_id, service_id, environment, source_kind, status, value_num, detail_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb)
+                INSERT INTO observations(id, project_id, service_id, environment, source_kind, status, value_num, detail_json, observed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?)
                 """,
                 UUID.randomUUID(), projectId, serviceId, environment, sourceKind, status, value,
-                JSON.writeValueAsString(detail == null ? Map.of() : detail));
+                JSON.writeValueAsString(detail == null ? Map.of() : detail),
+                Timestamp.from(effectiveTs));
     }
 
     @Transactional
@@ -143,25 +177,26 @@ public class DetectionService {
                 .findFirst()
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
 
+        Timestamp freshnessCutoff = Timestamp.from(clock.instant().minusSeconds(maxObservationAgeSeconds));
         List<DetectionRule.ObservationSample> samples = jdbc.query(
                 """
                 SELECT source_kind, status, value_num, detail_json::text
                 FROM observations
-                WHERE project_id=? AND service_id=? AND environment=?
-                ORDER BY observed_at DESC LIMIT 20
+                WHERE project_id=? AND service_id=? AND environment=? AND observed_at >= ?
+                ORDER BY observed_at DESC LIMIT 40
                 """,
                 (rs, row) -> new DetectionRule.ObservationSample(
                         rs.getString("source_kind"),
                         rs.getString("status"),
                         rs.getObject("value_num") == null ? null : rs.getDouble("value_num"),
                         parseMap(rs.getString(4))),
-                projectId, serviceId, environment);
+                projectId, serviceId, environment, freshnessCutoff);
 
         DetectionRule.AgentRunSample latestRun = jdbc.query(
                         """
                         SELECT run_id, status, complete, total_tool_calls, failed_tool_calls, duration_ms
                         FROM agent_runs
-                        WHERE project_id=? AND service_id=? AND environment=?
+                        WHERE project_id=? AND service_id=? AND environment=? AND observed_at >= ?
                         ORDER BY observed_at DESC LIMIT 1
                         """,
                         (rs, row) -> new DetectionRule.AgentRunSample(
@@ -171,7 +206,7 @@ public class DetectionService {
                                 rs.getInt("total_tool_calls"),
                                 rs.getInt("failed_tool_calls"),
                                 rs.getLong("duration_ms")),
-                        projectId, serviceId, environment)
+                        projectId, serviceId, environment, freshnessCutoff)
                 .stream()
                 .findFirst()
                 .orElse(null);

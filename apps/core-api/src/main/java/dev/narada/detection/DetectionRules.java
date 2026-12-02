@@ -88,17 +88,25 @@ public class DetectionRules {
         public RuleDecision evaluate(ObservationWindow window, Map<String, Object> config, int ruleVersion) {
             double maxRate = doubleParam(config, "maxErrorRate", 0.05);
             int minSamples = Math.max(1, intParam(config, "minSamples", 1));
+            double minTrafficRate = doubleParam(config, "minRequestRate", 0.0);
             List<ObservationSample> metricSamples = window.samples().stream()
                     .filter(s -> "PROMETHEUS_ERROR_RATE".equals(s.sourceKind()))
                     .toList();
-            if (metricSamples.size() < minSamples || metricSamples.getFirst().value() == null
-                    || "UNKNOWN".equals(metricSamples.getFirst().status())) {
+            if (metricSamples.size() < minSamples) {
                 return new RuleDecision(RuleDecision.Status.UNKNOWN, ruleVersion,
                         "error-rate:" + window.serviceName() + ":" + window.environment(),
                         "Error rate unknown for " + window.serviceName(), "INFO",
-                        "Missing metric samples");
+                        "Insufficient fresh metric samples (" + metricSamples.size() + " < " + minSamples + ")");
             }
-            double rate = metricSamples.getFirst().value();
+            ObservationSample latest = metricSamples.getFirst();
+            if (latest.value() == null || "UNKNOWN".equals(latest.status())
+                    || !hasSufficientTraffic(latest.detail(), minTrafficRate)) {
+                return new RuleDecision(RuleDecision.Status.UNKNOWN, ruleVersion,
+                        "error-rate:" + window.serviceName() + ":" + window.environment(),
+                        "Error rate unknown for " + window.serviceName(), "INFO",
+                        "Missing, stale, or below-minimum traffic sample");
+            }
+            double rate = latest.value();
             if (rate >= maxRate) {
                 return new RuleDecision(RuleDecision.Status.TRIGGERED, ruleVersion,
                         "error-rate:" + window.serviceName() + ":" + window.environment(),
@@ -118,17 +126,26 @@ public class DetectionRules {
         @Override
         public RuleDecision evaluate(ObservationWindow window, Map<String, Object> config, int ruleVersion) {
             double maxMs = doubleParam(config, "maxP95Ms", 500.0);
+            int minSamples = Math.max(1, intParam(config, "minSamples", 1));
+            double minTrafficRate = doubleParam(config, "minRequestRate", 0.0);
             List<ObservationSample> latencySamples = window.samples().stream()
                     .filter(s -> "PROMETHEUS_LATENCY_P95".equals(s.sourceKind()))
                     .toList();
-            if (latencySamples.isEmpty() || latencySamples.getFirst().value() == null
-                    || "UNKNOWN".equals(latencySamples.getFirst().status())) {
+            if (latencySamples.size() < minSamples) {
                 return new RuleDecision(RuleDecision.Status.UNKNOWN, ruleVersion,
                         "latency:" + window.serviceName() + ":" + window.environment(),
                         "Latency unknown for " + window.serviceName(), "INFO",
-                        "Missing latency samples");
+                        "Insufficient fresh latency samples (" + latencySamples.size() + " < " + minSamples + ")");
             }
-            double observed = latencySamples.getFirst().value();
+            ObservationSample latest = latencySamples.getFirst();
+            if (latest.value() == null || "UNKNOWN".equals(latest.status())
+                    || !hasSufficientTraffic(latest.detail(), minTrafficRate)) {
+                return new RuleDecision(RuleDecision.Status.UNKNOWN, ruleVersion,
+                        "latency:" + window.serviceName() + ":" + window.environment(),
+                        "Latency unknown for " + window.serviceName(), "INFO",
+                        "Missing, stale, or below-minimum traffic sample");
+            }
+            double observed = latest.value();
             if (observed >= maxMs) {
                 return new RuleDecision(RuleDecision.Status.TRIGGERED, ruleVersion,
                         "latency:" + window.serviceName() + ":" + window.environment(),
@@ -140,6 +157,21 @@ public class DetectionRules {
                     "latency:" + window.serviceName() + ":" + window.environment(),
                     "Latency normal", "INFO", "Latency within threshold");
         }
+    }
+
+    private static boolean hasSufficientTraffic(Map<String, Object> detail, double minTrafficRate) {
+        if (detail == null) {
+            return minTrafficRate <= 0.0;
+        }
+        Object raw = detail.get("requestRate");
+        if (raw instanceof Number n) {
+            double rate = n.doubleValue();
+            if (rate <= 0.0) {
+                return false;
+            }
+            return rate >= minTrafficRate;
+        }
+        return minTrafficRate <= 0.0;
     }
 
     public static final class AgentRetryLoopRule implements DetectionRule {
