@@ -18,12 +18,13 @@
 
 AgentLens remains completely operational without any LLM (health probes, Prometheus/Loki telemetry, incidents, deterministic assertions, and JSON capsules continue working). AI investigations stay unavailable (`make test-live-eval` exits `2`, `/internal/v1/providers/qualify` returns `503`) until explicitly configured and qualified.
 
-To prevent DNS-rebinding SSRF, `ProviderConfig` requires either `https://api.openai.com/v1` (with `AGENTLENS_LLM_HOSTED_EGRESS_APPROVED=true` and `OPENAI_API_KEY`) or an explicit private/loopback IPv4/IPv6 origin (`http://<ip>:<port>`) for Ollama. Inside `infrastructure/compose.yaml`, `postgres`, `rabbitmq`, and `specialist` stay strictly on the `internal: true` `backend` network, while `intelligence` attaches to `[backend, llm_egress]` so approved model traffic can route out without exposing `intelligence` on host ports:
+To prevent DNS-rebinding SSRF, `ProviderConfig` requires either `https://api.openai.com/v1` (with `AGENTLENS_LLM_HOSTED_EGRESS_APPROVED=true` and `OPENAI_API_KEY`), `https://generativelanguage.googleapis.com` (with `AGENTLENS_LLM_HOSTED_EGRESS_APPROVED=true` and `GEMINI_API_KEY`), or an explicit private/loopback IPv4/IPv6 origin (`http://<ip>:<port>`) for Ollama. Inside `infrastructure/compose.yaml`, `postgres`, `rabbitmq`, and `specialist` stay strictly on the `internal: true` `backend` network, while `intelligence` attaches to `[backend, llm_egress]` so approved model traffic can route out without exposing `intelligence` on host ports. Note: `llm_egress` provides Docker bridge routing only (not a stateful destination firewall); strict destination/classification allowlisting is enforced at the Java `ModelPolicyController` / `EvidenceGateway` and Python `ProviderConfig` layers, and production deployments may add host egress firewall rules to `generativelanguage.googleapis.com` / `api.openai.com` if required.
 
 1. **Non-Compose host run + Host Ollama:** Set `AGENTLENS_LLM_ENDPOINT=http://127.0.0.1:11434`.
 2. **Docker Compose + Host Ollama (Linux):** Inside a container, `127.0.0.1` refers to the `intelligence` container itself — not the host. Bind Ollama to the Docker bridge IP (e.g. `OLLAMA_HOST=172.17.0.1:11434`) or host LAN IP and configure `AGENTLENS_LLM_ENDPOINT=http://172.17.0.1:11434` (still a pinned private IP).
 3. **Docker Compose + Containerized Ollama or Private LAN Server:** Attach an Ollama container on a pinned private IPv4 or set `AGENTLENS_LLM_ENDPOINT=http://<private-lan-ip>:11434` (reachable over `llm_egress`).
-4. **Docker Compose + Approved Hosted OpenAI:** Set `AGENTLENS_LLM_PROVIDER=openai`, `AGENTLENS_LLM_MODEL=gpt-4o-mini`, `AGENTLENS_LLM_HOSTED_EGRESS_APPROVED=true`, and pass `OPENAI_API_KEY` solely via runtime environment / non-committed `.env`.
+4. **Docker Compose + Approved Hosted Gemini:** Set `AGENTLENS_LLM_PROVIDER=gemini`, `AGENTLENS_LLM_MODEL=gemini-2.5-flash`, `AGENTLENS_LLM_ENDPOINT=https://generativelanguage.googleapis.com`, `AGENTLENS_LLM_HOSTED_EGRESS_APPROVED=true`, `AGENTLENS_LLM_SYNTHETIC_ONLY=true`, and pass `GEMINI_API_KEY` solely via runtime environment / non-committed `.env` (do not set a conflicting `GOOGLE_API_KEY`).
+5. **Docker Compose + Approved Hosted OpenAI:** Set `AGENTLENS_LLM_PROVIDER=openai`, `AGENTLENS_LLM_MODEL=gpt-4o-mini`, `AGENTLENS_LLM_ENDPOINT=https://api.openai.com/v1`, `AGENTLENS_LLM_HOSTED_EGRESS_APPROVED=true`, and pass `OPENAI_API_KEY` solely via runtime environment / non-committed `.env`.
 
 ## 2. Diagnostics (`Doctor`)
 
@@ -43,5 +44,5 @@ Sign in and query `GET /api/v1/doctor` (or check Settings & Audit in the UI) to 
 
 ## 4. Upgrades & Rollback Limits
 
-- Flyway migrations (`V1`–`V4`) are forward-only (`apps/core-api/src/main/resources/db/migration/`). Always take a `pg_dump` backup before upgrading container tags; rolling back across a schema migration requires restoring the pre-upgrade dump.
+- Flyway migrations (`V1`–`V5`) are forward-only (`apps/core-api/src/main/resources/db/migration/`). Always take a `pg_dump` backup before upgrading container tags; rolling back across a schema migration requires restoring the pre-upgrade dump.
 - Note: Specialist task state (`apps/specialist`) is bounded in-memory (`max_active=8`, `max_retained=128`, `retention_seconds=120.0`) and does not survive specialist process restart; authoritative investigation reports and evidence live in PostgreSQL.

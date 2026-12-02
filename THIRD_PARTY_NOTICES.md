@@ -15,6 +15,7 @@ AgentLens V1 is an original self-hosted control plane and bounded investigation 
 | `ag-ui-protocol` | `1.0.0` | `ag-ui-protocol/ag-ui` | MIT | Official event models (`RUN_STARTED`, `STEP_STARTED`, `STEP_FINISHED`, `STATE_SNAPSHOT`, `RUN_FINISHED`, `RUN_ERROR`) in `agui.py` |
 | `deepagents` | `0.7.44` | `langchain-ai/deepagents` | MIT | Bounded agent harness (`create_deep_agent`, `StateBackend`) wrapped with default-deny `AllowedToolMiddleware` |
 | `langgraph` | `1.2.25` | `langchain-ai/langgraph` | MIT | Execution runtime backing DeepAgents |
+| `langchain-google-genai` | `4.5.3` | `langchain-ai/langchain-google` | MIT | Approved hosted Gemini adapter (`google-genai==3.6.1`, Apache-2.0) disabled until explicit egress approval |
 | `langchain-ollama` | `1.2.0` | `langchain-ai/langchain` | MIT | Approved local Ollama model adapter & live HTTP boundary checks |
 | `langchain-openai` | `1.8.5` | `langchain-ai/langchain` | MIT | Approved hosted OpenAI adapter (disabled until explicit egress approval) & bounded retry checks |
 | `fastapi` | `0.128.0` | `fastapi/fastapi` | MIT | Internal ASGI HTTP APIs with custom pre-deserialization body bounds |
@@ -28,7 +29,7 @@ AgentLens V1 is an original self-hosted control plane and bounded investigation 
 | Component / Artifact | Upstream Repository / Project | License | Usage in AgentLens V1 |
 |---|---|---|---|
 | Spring Boot (`4.2.0`), Spring WebMVC, Spring JDBC, Spring Security (`7.x`) | `spring-projects/spring-boot`, `spring-projects/spring-security` | Apache-2.0 | Authoritative control plane, session/CSRF auth, scoped filters |
-| Flyway (`flyway-database-postgresql`) | `flyway/flyway` | Apache-2.0 | Forward-only PostgreSQL migrations (`V1`–`V4`) |
+| Flyway (`flyway-database-postgresql`) | `flyway/flyway` | Apache-2.0 | Forward-only PostgreSQL migrations (`V1`–`V5`) |
 | PostgreSQL JDBC Driver (`org.postgresql:postgresql`) | `pgjdbc/pgjdbc` | BSD-2-Clause | Direct parameterized JDBC transactions, leases & outbox |
 | RabbitMQ AMQP Java Client (`com.rabbitmq:amqp-client`) | `rabbitmq/rabbitmq-java-client` | Apache-2.0 / MPL-2.0 | Publisher confirms, manual ACK, DLQ notifications |
 | Apache HttpClient 5 (`org.apache.httpcomponents.client5:httpclient5`) | `apache/httpcomponents-client` | Apache-2.0 | SSRF-safe DNS-pinned outbound connector HTTP client |

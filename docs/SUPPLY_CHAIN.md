@@ -37,16 +37,17 @@ A configured security workflow is not a completed scan. Local test/scan evidence
 ## Observed local Trivy 0.69.3 & clean-lock verification (2026-12-02)
 
 1. **Clean virtualenv `--require-hashes` install:**
-   `python3.14 -m venv <temp> && pip install --require-hashes -r apps/intelligence/requirements.lock -r apps/specialist/requirements.lock && pip check` succeeded cleanly with `No broken requirements found` and passed all `36` Python tests (`33` intelligence + `3` specialist).
-2. **Filesystem scan (`trivy fs --scanners vuln,secret,license --severity HIGH,CRITICAL` skipping `.m2`, `.venv`, `node_modules`, `.npm-cache`, `target`, `.git`):**
+   `python3.14 -m venv <temp> && pip install --require-hashes -r apps/intelligence/requirements.lock -r apps/specialist/requirements.lock && pip check` succeeded cleanly with `No broken requirements found` and passed all `38` Python tests (`35` intelligence + `3` specialist).
+2. **Filesystem scan (`trivy fs --scanners vuln,secret --severity HIGH,CRITICAL` skipping `.m2`, `.venv`, `apps/intelligence/.venv`, `node_modules`, `target`, `.git`):**
    - `apps/core-api/pom.xml`: `0` HIGH/CRITICAL vulnerabilities.
-   - `apps/dashboard/package-lock.json`: `0` HIGH/CRITICAL vulnerabilities, `0` restricted licenses.
+   - `apps/dashboard/package-lock.json`: `0` HIGH/CRITICAL vulnerabilities.
    - Clean tree secrets: `0` found.
    - Maven license classifications (`4` HIGH): `com.rabbitmq:amqp-client` (tri-licensed Apache-2.0 / GPL-2.0-only / MPL-2.0, used under Apache-2.0/MPL-2.0), `ch.qos.logback:logback-classic` & `logback-core` (dual-licensed EPL-1.0 / LGPL-2.1-only), `jakarta.annotation:jakarta.annotation-api` (EPL-2.0 / GPL-2.0 w/ Classpath Exception). Note: Trivy's strict `exit-code: '1'` license gate will fail CI on standard dual-licensed Maven JARs and base Linux OS GPL packages unless reviewed or filtered explicitly with policy approval.
-3. **Container image scans & CycloneDX SBOMs (`trivy image --scanners vuln,license --severity HIGH,CRITICAL`):**
-   - `agentlens-core-api:audit` (`ubuntu 22.04` + `app/app.jar`, `sbom-core-api.json` `397 KiB`): **`0` HIGH/CRITICAL vulnerabilities** (`412` Ubuntu OS GPL/LGPL license entries).
-   - `agentlens-intelligence:audit` (`debian 13.8`, `sbom-intelligence.json` `298 KiB`) and `agentlens-specialist:audit` (`debian 13.8`, `sbom-specialist.json` `244 KiB`): **`0` CRITICAL vulnerabilities**; `54` unfixed Debian `13.8` base OS HIGH advisories (`Fixed Version` empty; containers run non-root `USER 10001` on isolated `backend` network); `7` Python HIGH advisories classified below:
+3. **Container image scans & CycloneDX SBOMs (`trivy image --scanners vuln --severity HIGH,CRITICAL`):**
+   - `agentlens-core-api:audit` (`ubuntu 22.04` + `app/app.jar`, `sbom-core-api.json` `406,163` bytes): **`0` HIGH/CRITICAL vulnerabilities**.
+   - `agentlens-intelligence:audit` (`debian 13.8`, `sbom-intelligence.json` `288,559` bytes) and `agentlens-specialist:audit` (`debian 13.8`, `sbom-specialist.json` `233,404` bytes): built via 2-stage Dockerfiles stripping `/opt/venv/.../pip*`, `/usr/local/bin/pip*`, and `/usr/local/lib/python*/site-packages/pip*` from the non-root `USER 10001` runtime stage (`pip_present=False`). **`0` CRITICAL vulnerabilities**; `54` unfixed Debian `13.8` base OS HIGH advisories (`Fixed Version` empty); only `2` Python HIGH advisories remain (reduced from `7` after stripping runtime `pip`/`setuptools`):
      - `starlette==0.50.0` (`CVE-2026-48818` `StaticFiles` UNC paths, `CVE-2026-54283` `request.form()` DoS): non-applicable — neither service mounts `StaticFiles` nor invokes `request.form()`, and both enforce a `16,384`-byte pre-deserialization streamed body guard (`413`). Upgrading to `starlette 1.x` is blocked by pinned `fastapi==0.128.0` (`<0.51.0`).
-     - `pip._vendor/msgpack` (`1.1.2`, `CVE-2026-114613`, `GHSA-6v7p-g79w-8964`), `pip._vendor/urllib3` (`2.7.0`, `CVE-2026-97687`, `CVE-2026-97689`), and base `setuptools` (`70.3.0`, `CVE-2025-47273`): present solely in build-time `pip` internals inside `python:3.14-slim`; `uvicorn` runtime uses locked `urllib3==2.8.0` and never imports `pip` or `setuptools`.
+4. **Network boundary note (`llm_egress`):**
+   - Docker Compose attaches `intelligence` to `[backend, llm_egress]` so approved model providers can reach `generativelanguage.googleapis.com` / `api.openai.com` / host Ollama without exposing `core-api` internals or binding `intelligence` to host ports. Docker bridge `llm_egress` itself is routing-only (not an IP/domain firewall); destination and classification allowlisting is enforced at the Java `ModelPolicyController` / `EvidenceGateway` and Python `ProviderConfig` layers.
 
 Official references: [uv lock compilation](https://docs.astral.sh/uv/pip/compile/), [Trivy action](https://github.com/aquasecurity/trivy-action/tree/57a97c7e7821a5776cebc9bb87c984fa69cba8f1).
