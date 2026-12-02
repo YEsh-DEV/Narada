@@ -1,5 +1,6 @@
 package dev.narada.identity;
 
+import dev.narada.evidence.SpecialistGrantService;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -17,8 +18,14 @@ import org.springframework.web.filter.OncePerRequestFilter;
 public final class MachineAuthFilter extends OncePerRequestFilter {
     private final ProjectAccessService access;
     private final String internalSecret;
+    private final SpecialistGrantService grants;
 
     public MachineAuthFilter(ProjectAccessService access, String internalSecret) {
+        this(access, internalSecret, null);
+    }
+
+    public MachineAuthFilter(ProjectAccessService access, String internalSecret, SpecialistGrantService grants) {
+        this.grants = grants;
         this.access = access;
         this.internalSecret = internalSecret == null ? "" : internalSecret.trim();
     }
@@ -27,12 +34,25 @@ public final class MachineAuthFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
         String path = request.getRequestURI();
+        if (path.equals("/internal/v1/specialist-evidence/query") || path.equals("/internal/v1/specialist-grants/validate")) {
+            var grant = grants == null ? java.util.Optional.<SpecialistGrantService.Grant>empty()
+                    : grants.authenticate(extractBearer(request));
+            if (grant.isEmpty()) {
+                writeJsonError(response, 401, "Unauthorized");
+                return;
+            }
+            var auth = UsernamePasswordAuthenticationToken.authenticated(
+                    grant.get(), null, List.of(new SimpleGrantedAuthority("ROLE_SPECIALIST")));
+            runWithIsolatedContext(auth, request, response, chain);
+            return;
+        }
         if (path.startsWith("/internal/v1/")) {
             if (internalSecret.isEmpty()) {
                 writeJsonError(response, 503, "Internal endpoint unavailable");
                 return;
             }
             String bearer = extractBearer(request);
+            if (grants != null && bearer != null && bearer.startsWith("als_")) grants.auditWrongEndpoint();
             if (bearer == null || !MessageDigest.isEqual(
                     bearer.getBytes(StandardCharsets.UTF_8),
                     internalSecret.getBytes(StandardCharsets.UTF_8))) {
@@ -78,17 +98,13 @@ public final class MachineAuthFilter extends OncePerRequestFilter {
             HttpServletResponse response,
             FilterChain chain) throws ServletException, IOException {
         var previous = SecurityContextHolder.getContext();
-        boolean hadAuthenticatedUser = previous != null && previous.getAuthentication() != null
-                && previous.getAuthentication().isAuthenticated();
         var isolated = SecurityContextHolder.createEmptyContext();
         isolated.setAuthentication(auth);
         SecurityContextHolder.setContext(isolated);
         try {
             chain.doFilter(request, response);
         } finally {
-            if (hadAuthenticatedUser) {
-                SecurityContextHolder.setContext(previous);
-            }
+            SecurityContextHolder.setContext(previous);
         }
     }
 

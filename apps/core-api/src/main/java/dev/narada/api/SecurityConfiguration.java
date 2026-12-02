@@ -1,6 +1,7 @@
 package dev.narada.api;
 
 import dev.narada.identity.MachineAuthFilter;
+import dev.narada.evidence.SpecialistGrantService;
 import dev.narada.identity.ProjectAccessService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationRunner;
@@ -42,9 +43,11 @@ public class SecurityConfiguration {
             HttpSessionSecurityContextRepository repository,
             CsrfTokenRepository csrfRepository,
             ProjectAccessService accessService,
+            SpecialistGrantService specialistGrants,
             @Value("${agentlens.internal.bearer-secret:}") String internalSecret) throws Exception {
         return http.authorizeHttpRequests(auth -> auth
                         .requestMatchers("/api/v1/csrf", "/api/v1/login", "/healthz").permitAll()
+                        .requestMatchers("/internal/v1/specialist-evidence/query", "/internal/v1/specialist-grants/validate").hasRole("SPECIALIST")
                         .requestMatchers("/internal/v1/**").hasRole("INTERNAL")
                         .requestMatchers("/api/v1/webhooks/**", "/api/v1/agent-runs").hasRole("MACHINE_INGEST")
                         .requestMatchers("/api/v1/deployments").hasRole("MACHINE_DEPLOY")
@@ -54,7 +57,7 @@ public class SecurityConfiguration {
                         .csrfTokenRepository(csrfRepository)
                         .ignoringRequestMatchers("/internal/v1/**", "/api/v1/webhooks/**", "/api/v1/deployments", "/api/v1/agent-runs"))
                 .securityContext(context -> context.securityContextRepository(repository))
-                .addFilterBefore(new MachineAuthFilter(accessService, internalSecret), UsernamePasswordAuthenticationFilter.class)
+                .addFilterBefore(new MachineAuthFilter(accessService, internalSecret, specialistGrants), UsernamePasswordAuthenticationFilter.class)
                 .exceptionHandling(errors -> errors
                         .authenticationEntryPoint((request, response, failure) -> response.sendError(401))
                         .accessDeniedHandler((request, response, failure) -> response.sendError(403)))

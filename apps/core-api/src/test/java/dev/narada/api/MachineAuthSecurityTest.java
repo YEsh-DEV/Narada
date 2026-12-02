@@ -38,10 +38,11 @@ class MachineAuthSecurityTest {
         okReq.addHeader("Authorization", "Bearer correct-internal-secret-32-chars!");
         var okRes = new MockHttpServletResponse();
         try {
-            configured.doFilter(okReq, okRes, new MockFilterChain());
+            configured.doFilter(okReq, okRes, (request, response) ->
+                    assertThat(SecurityContextHolder.getContext().getAuthentication().getAuthorities())
+                            .extracting("authority").contains("ROLE_INTERNAL"));
             assertThat(okRes.getStatus()).isEqualTo(200);
-            assertThat(SecurityContextHolder.getContext().getAuthentication().getAuthorities())
-                    .extracting("authority").contains("ROLE_INTERNAL");
+            assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
         } finally {
             SecurityContextHolder.clearContext();
         }
@@ -66,11 +67,12 @@ class MachineAuthSecurityTest {
         okReq.addHeader("X-AgentLens-Api-Key", "al_valid_project_key_123456");
         var okRes = new MockHttpServletResponse();
         try {
-            filter.doFilter(okReq, okRes, new MockFilterChain());
+            filter.doFilter(okReq, okRes, (request, response) ->
+                    assertThat(SecurityContextHolder.getContext().getAuthentication().getPrincipal())
+                            .isInstanceOf(ProjectAccessService.AuthenticatedKey.class));
             assertThat(okRes.getStatus()).isEqualTo(200);
             assertThat(okReq.getSession(false)).isNull();
-            assertThat(SecurityContextHolder.getContext().getAuthentication().getPrincipal())
-                    .isInstanceOf(ProjectAccessService.AuthenticatedKey.class);
+            assertThat(SecurityContextHolder.getContext().getAuthentication()).isNull();
         } finally {
             SecurityContextHolder.clearContext();
         }

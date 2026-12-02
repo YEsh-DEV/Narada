@@ -91,11 +91,8 @@ public class EvidenceGateway {
             audit.record(req.projectId(), "evidence-gateway", "EVIDENCE_DENIED_CLASSIFICATION", req.jobId());
             throw new ResponseStatusException(HttpStatus.FORBIDDEN);
         }
-        // Narrower specialist grant (when supplied) cannot exceed permitted policy or omit required class.
-        if (req.callerClasses() != null && !req.callerClasses().contains(requiredClass)) {
-            audit.record(req.projectId(), "evidence-gateway", "EVIDENCE_DENIED_NARROW_GRANT", req.jobId());
-            throw new ResponseStatusException(HttpStatus.FORBIDDEN);
-        }
+        // callerClasses is retained for wire compatibility only. Authenticated specialist
+        // capabilities are checked by SpecialistGrantService before reaching this method.
 
         JobStore.Job job = jobs.find(req.projectId(), req.jobId())
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
