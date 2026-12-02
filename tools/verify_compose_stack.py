@@ -187,7 +187,7 @@ def run() -> None:
         doctor = api.json("GET", "/api/v1/doctor")
         checks = doctor["checks"]
         assert doctor["healthy"] is True, f"Doctor failed: {doctor}"
-        assert checks["postgres"]["ok"] is True and checks["postgres"]["appliedMigrations"] == 3
+        assert checks["postgres"]["ok"] is True and checks["postgres"]["appliedMigrations"] >= 4
         assert checks["rabbitmq"]["enabled"] is True and checks["rabbitmq"]["ok"] is True
         assert checks["intelligence"]["ok"] is True
         print(f"[compose] /api/v1/doctor PASS: {doctor}")

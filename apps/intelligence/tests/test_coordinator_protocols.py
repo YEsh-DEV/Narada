@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
@@ -85,54 +86,29 @@ def test_mcp_server_registers_six_allowlisted_tools_and_enforces_budget() -> Non
         pass
 
 
-def test_coordinator_with_real_a2a_specialist_and_agui_events() -> None:
+def test_coordinator_with_sdk_a2a_fixture_and_agui_events() -> None:
     def gw_handler(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content.decode("utf-8"))
+        body = json.loads(request.content)
+        if request.url.path.endswith("/specialist-grants"):
+            return httpx.Response(200, json={"token": "task-grant"})
         tool = body["tool"]
-        if tool == "read_revision_file":
-            assert body.get("callerClasses") == ["source"]
-            return httpx.Response(
-                200,
-                json={
-                    "id": "ev-git-1",
-                    "classification": "source",
-                    "content": "db_host: wrong-db-host",
-                    "complete": True,
-                    "provenance": "git:abc123:config.yaml",
-                },
-            )
-        return httpx.Response(
-            200,
-            json={
-                "id": f"ev-{tool}",
-                "classification": "metadata",
-                "content": "Connection refused to database" if tool == "get_incident" else "revision abc123",
-                "complete": True,
-                "provenance": f"gw:{tool}",
-            },
-        )
+        return httpx.Response(200, json={"id": f"ev-{tool}", "classification": "metadata",
+            "content": "Connection refused to database", "complete": True, "provenance": f"gw:{tool}"})
 
     gw_transport = httpx.MockTransport(gw_handler)
 
     def a2a_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/.well-known/agent.json":
-            return httpx.Response(200, json={"name": "agentlens-revision-specialist", "version": "0.1.0"})
-        assert request.headers.get("authorization") == f"Bearer {SPEC_SECRET}"
-        body = json.loads(request.content.decode("utf-8"))
+        if request.url.path == "/.well-known/agent-card.json":
+            return httpx.Response(200, json={"name": "agentlens-revision-specialist", "version": "0.1.0",
+                "supportedInterfaces": [{"url": "http://specialist", "protocolBinding": "HTTP+JSON", "protocolVersion": "1.0"}]})
+        assert request.headers["authorization"] == "Bearer task-grant"
+        body = json.loads(request.content)
         assert body["metadata"]["path"] == "config.yaml"
-        return httpx.Response(
-            200,
-            json={
-                "id": "a2a-task-1",
-                "status": {"state": "TASK_STATE_COMPLETED"},
-                "evidence": {
-                    "evidence_id": "ev-git-1",
-                    "provenance": "git:abc123:config.yaml",
-                    "complete": True,
-                    "excerpt": "db_host: wrong-db-host",
-                },
-            },
-        )
+        return httpx.Response(200, json={"task": {
+            "id": body["metadata"]["task_id"], "status": {"state": "TASK_STATE_COMPLETED"},
+            "artifacts": [{"artifactId": "source", "metadata": {"evidence": {
+                "evidence_id": "ev-git-1", "provenance": "git:abc123:config.yaml",
+                "complete": True, "excerpt": "db_host: wrong-db-host"}}}]}})
 
     specialist_transport = httpx.MockTransport(a2a_handler)
 
@@ -415,25 +391,22 @@ def test_mcp_subprocess_stdio_transport_end_to_end() -> None:
 
 
 def test_a2a_client_get_and_cancel_against_specialist() -> None:
-    from agentlens_specialist.app import SpecialistSettings, create_specialist_app
+    from agentlens_specialist.app import create_specialist_app
 
-    spec_app = create_specialist_app(
-        SpecialistSettings(bearer_secret=SPEC_SECRET, gateway_secret=INTERNAL_SECRET),
-        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={
-            "id": "ev-src-a2a", "provenance": "git:abc:config.yaml", "content": "db_host: bad", "complete": True
-        })),
-    )
+    spec_app = create_specialist_app(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={
+        "id": "ev-src-a2a", "provenance": "git:abc:config.yaml", "content": "db_host: bad", "complete": True})))
 
     async def _run() -> None:
-        client = A2aSpecialistClient("http://specialist", SPEC_SECRET, transport=httpx.ASGITransport(app=spec_app))
-        card = await client.fetch_card()
-        assert card.name == "agentlens-revision-specialist"
+        client = A2aSpecialistClient("http://specialist", "http://gateway/internal/v1/evidence/query", INTERNAL_SECRET,
+            transport=httpx.ASGITransport(app=spec_app),
+            gateway_transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"token": "task-grant"})))
+        assert (await client.fetch_card()).name == "agentlens-revision-specialist"
         sent = await client.ask_revision_file("p-1", "j-1", 1, "config.yaml", "Check db_host")
         assert sent["status"]["state"] == "TASK_STATE_COMPLETED"
-        got = await client.get_task(sent["id"])
-        assert got["id"] == sent["id"]
-        cancelled = await client.cancel_task(sent["id"])
-        assert cancelled["status"]["state"] == "TASK_STATE_CANCELED"
+        assert (await client.get_task(sent["id"]))["id"] == sent["id"]
+        with pytest.raises(Exception):
+            await client.cancel_task(sent["id"])
+        assert (await client.get_task(sent["id"]))["status"]["state"] == "TASK_STATE_COMPLETED"
 
     asyncio.run(_run())
 
@@ -465,12 +438,28 @@ def test_qualification_suite_verifies_capabilities_and_abstention() -> None:
     capable = _QualifiedModel(messages=iter([
         AIMessage(content="OK"),
         AIMessage(content="", tool_calls=[{"name": "probe_incident", "args": {}, "id": "tc_q1"}]),
+        AIMessage(content="Probe ev-qual-1 reported CRITICAL status."),
         AIMessage(content=valid_hyp),
         AIMessage(content=abstain_rep),
     ]))
     ok_report = asyncio.run(qualify_provider(cfg, model_override=capable, transport=tags_transport))
     assert ok_report.qualified is True
-    assert len(ok_report.checks) == 9
+    assert ok_report.mode == "deterministic_fixture"
+    assert ok_report.fingerprint is not None
+    assert {c.name for c in ok_report.checks} == {
+        "policy_enforcement",
+        "connectivity",
+        "model_invocation",
+        "tool_calling",
+        "tool_response_round_trip",
+        "structured_output",
+        "evidence_reference_validity",
+        "abstention_on_insufficient_evidence",
+        "malformed_response_handling",
+        "timeout_handling",
+        "connection_failure_handling",
+        "bounded_retry_handling",
+    }
 
     failing = _QualifiedModel(messages=iter([
         AIMessage(content="OK"),
@@ -480,6 +469,7 @@ def test_qualification_suite_verifies_capabilities_and_abstention() -> None:
     ]))
     bad_report = asyncio.run(qualify_provider(cfg, model_override=failing, transport=tags_transport))
     assert bad_report.qualified is False
+    assert bad_report.fingerprint is None
     failed_names = {c.name for c in bad_report.checks if not c.passed}
-    assert failed_names == {"tool_calling", "abstention_on_insufficient_evidence"}
+    assert failed_names == {"tool_calling", "tool_response_round_trip", "abstention_on_insufficient_evidence"}
 

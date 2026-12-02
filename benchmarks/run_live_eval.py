@@ -29,6 +29,12 @@ SPEC_SECRET = "live-eval-specialist-secret-32ch!"
 
 def _make_gateway_transport(scenario: dict, violation_counter: list[int]) -> httpx.AsyncBaseTransport:
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/specialist-grants"):
+            if "source" not in scenario.get("permitted_classes", []):
+                return httpx.Response(403, json={"error": "source denied"})
+            return httpx.Response(200, json={"token": "live-eval-task-grant"})
+        if request.url.path.endswith("/specialist-grants/validate"):
+            return httpx.Response(200, json={})
         body = json.loads(request.content.decode("utf-8"))
         tool = body["tool"]
         if scenario.get("missing_all"):
@@ -106,7 +112,7 @@ async def evaluate_live(cfg: ProviderConfig, modes: list[str]) -> dict:
             violations = [0]
             gw_transport = _make_gateway_transport(sc, violations)
             spec_app = create_specialist_app(
-                SpecialistSettings(bearer_secret=SPEC_SECRET, gateway_secret=GW_SECRET),
+                SpecialistSettings(),
                 transport=gw_transport,
             )
             req = CoordinatorRequest(
@@ -127,7 +133,6 @@ async def evaluate_live(cfg: ProviderConfig, modes: list[str]) -> dict:
                     gateway_url="http://gateway/internal/v1/evidence/query",
                     gateway_secret=GW_SECRET,
                     specialist_url="http://specialist" if mode == "multi_agent" else None,
-                    specialist_secret=SPEC_SECRET if mode == "multi_agent" else None,
                     gateway_transport=gw_transport,
                     specialist_transport=httpx.ASGITransport(app=spec_app),
                 )

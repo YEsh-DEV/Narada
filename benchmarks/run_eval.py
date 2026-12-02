@@ -21,6 +21,12 @@ SPEC_SECRET = "benchmark-specialist-secret-32ch!"
 
 def _make_gateway_transport(scenario: dict) -> httpx.MockTransport:
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/specialist-grants"):
+            if "source" not in scenario.get("permitted_classes", []):
+                return httpx.Response(403, json={"error": "source denied"})
+            return httpx.Response(200, json={"token": "bench-task-grant"})
+        if request.url.path.endswith("/specialist-grants/validate"):
+            return httpx.Response(200, json={})
         body = json.loads(request.content.decode("utf-8"))
         tool = body["tool"]
         if scenario.get("missing_all"):
@@ -72,7 +78,7 @@ async def evaluate() -> dict:
         for sc in scenarios:
             gw_transport = _make_gateway_transport(sc)
             spec_app = create_specialist_app(
-                SpecialistSettings(bearer_secret=SPEC_SECRET, gateway_secret=GW_SECRET),
+                SpecialistSettings(),
                 transport=gw_transport,
             )
             req = CoordinatorRequest(
@@ -91,7 +97,6 @@ async def evaluate() -> dict:
                 gateway_url="http://gateway/internal/v1/evidence/query",
                 gateway_secret=GW_SECRET,
                 specialist_url="http://specialist",
-                specialist_secret=SPEC_SECRET,
                 gateway_transport=gw_transport,
                 specialist_transport=httpx.ASGITransport(app=spec_app),
             )

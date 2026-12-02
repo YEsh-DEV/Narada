@@ -95,8 +95,8 @@ async def run_investigation(
     gateway = EvidenceGatewayClient(gateway_url, gateway_secret, transport=gateway_transport)
     mcp = build_mcp_server(gateway, scope, budget)
     a2a_client = (
-        A2aSpecialistClient(specialist_url, specialist_secret, transport=specialist_transport)
-        if specialist_url and specialist_secret
+        A2aSpecialistClient(specialist_url, gateway_url, gateway_secret, transport=specialist_transport, gateway_transport=gateway_transport)
+        if specialist_url
         else None
     )
 

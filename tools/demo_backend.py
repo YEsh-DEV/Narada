@@ -148,7 +148,6 @@ def run_demo() -> None:
     core_port = free_port()
 
     internal_secret = secrets.token_hex(24)
-    specialist_secret = secrets.token_hex(24)
     admin_user = "demo_admin"
     admin_pass = secrets.token_hex(16)
     admin_hash = hash_bcrypt_12(admin_pass)
@@ -201,14 +200,15 @@ def run_demo() -> None:
         )
 
         gateway_url = f"http://127.0.0.1:{core_port}/internal/v1/evidence/query"
+        specialist_gateway_url = f"http://127.0.0.1:{core_port}/internal/v1/specialist-evidence/query"
 
         print(f"[demo] Starting A2A specialist on 127.0.0.1:{spec_port}...")
         spec_env = os.environ.copy()
+        spec_env.pop("AGENTLENS_INTERNAL_BEARER_SECRET", None)
         spec_env.update({
             "PYTHONPATH": str(ROOT / "apps/specialist/src"),
-            "AGENTLENS_SPECIALIST_BEARER_SECRET": specialist_secret,
-            "AGENTLENS_EVIDENCE_GATEWAY_URL": gateway_url,
-            "AGENTLENS_INTERNAL_BEARER_SECRET": internal_secret,
+            "AGENTLENS_SPECIALIST_GATEWAY_URL": specialist_gateway_url,
+            "AGENTLENS_SPECIALIST_PUBLIC_URL": f"http://127.0.0.1:{spec_port}",
         })
         procs.append(subprocess.Popen(
             [str(VENV_PY), "-m", "uvicorn", "agentlens_specialist.app:app", "--host", "127.0.0.1", "--port", str(spec_port), "--log-level", "warning"],
@@ -223,7 +223,6 @@ def run_demo() -> None:
             "AGENTLENS_INTERNAL_BEARER_SECRET": internal_secret,
             "AGENTLENS_EVIDENCE_GATEWAY_URL": gateway_url,
             "AGENTLENS_SPECIALIST_URL": f"http://127.0.0.1:{spec_port}",
-            "AGENTLENS_SPECIALIST_BEARER_SECRET": specialist_secret,
         })
         procs.append(subprocess.Popen(
             [str(VENV_PY), "-m", "uvicorn", "agentlens_intelligence.app:app", "--host", "127.0.0.1", "--port", str(intel_port), "--log-level", "warning"],

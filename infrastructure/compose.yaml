@@ -92,9 +92,7 @@ services:
     build:
       context: ../apps/specialist
     environment:
-      AGENTLENS_SPECIALIST_BEARER_SECRET: ${AGENTLENS_SPECIALIST_BEARER_SECRET:?Set AGENTLENS_SPECIALIST_BEARER_SECRET}
-      AGENTLENS_INTERNAL_BEARER_SECRET: ${AGENTLENS_INTERNAL_BEARER_SECRET:?Set AGENTLENS_INTERNAL_BEARER_SECRET}
-      AGENTLENS_EVIDENCE_GATEWAY_URL: http://core-api:8080/internal/v1/evidence/query
+      AGENTLENS_SPECIALIST_GATEWAY_URL: http://core-api:8080/internal/v1/specialist-evidence/query
     networks: [backend]
     healthcheck:
       test: [CMD-SHELL, 'python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8001/healthz\")"']
