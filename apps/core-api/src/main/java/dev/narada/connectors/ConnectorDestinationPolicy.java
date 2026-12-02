@@ -1,6 +1,5 @@
 package dev.narada.connectors;
 
-import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
@@ -74,20 +73,8 @@ public class ConnectorDestinationPolicy {
     }
 
     public static boolean isPrivateOrLoopback(InetAddress address) {
-        if (address.isLoopbackAddress() || address.isSiteLocalAddress()) {
-            return true;
-        }
-        if (address instanceof Inet4Address) {
-            byte[] raw = address.getAddress();
-            int b0 = raw[0] & 0xFF;
-            int b1 = raw[1] & 0xFF;
-            return b0 == 10
-                    || (b0 == 172 && b1 >= 16 && b1 <= 31)
-                    || (b0 == 192 && b1 == 168)
-                    || b0 == 127
-                    || (b0 == 100 && b1 >= 64 && b1 <= 127);
-        }
-        return false;
+        return SsrfSafeHttpClient.isBlockedAddress(address, false)
+                && !SsrfSafeHttpClient.isBlockedAddress(address, true);
     }
 
     private static List<AllowedOrigin> parseOrigins(String csv) {

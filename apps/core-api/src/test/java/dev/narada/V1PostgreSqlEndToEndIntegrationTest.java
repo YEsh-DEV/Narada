@@ -447,35 +447,70 @@ class V1PostgreSqlEndToEndIntegrationTest {
             UUID liveJobId = UUID.fromString(liveJobResp.path("jobId").asText());
             JobStore.Lease liveLease = jobStore.claim(projectA, liveJobId, UUID.randomUUID(), 30).orElseThrow();
 
-            var liveStreamFuture = clientA.getAsync("/api/v1/projects/" + projectA + "/jobs/" + liveJobId + "/events?waitMs=6000");
-            Thread.sleep(150);
-            assertThat(clientA.bearerPost("/internal/v1/jobs/" + liveJobId + "/progress", INTERNAL_SECRET, Map.of(
-                    "projectId", projectA,
-                    "leaseEpoch", liveLease.epoch(),
-                    "eventType", "STEP_STARTED",
-                    "payload", Map.of("type", "STEP_STARTED", "stepName", "collect_evidence"))).statusCode()).isEqualTo(200);
-            assertThat(clientA.bearerPost("/internal/v1/jobs/" + liveJobId + "/progress", INTERNAL_SECRET, Map.of(
-                    "projectId", projectA,
-                    "leaseEpoch", liveLease.epoch(),
-                    "eventType", "TOOL_CALL_START",
-                    "payload", Map.of("type", "TOOL_CALL_START", "toolCallId", "tc-live-1", "toolCallName", "get_metric_window"))).statusCode()).isEqualTo(200);
-            assertThat(clientA.bearerPost("/internal/v1/jobs/" + liveJobId + "/progress", INTERNAL_SECRET, Map.of(
-                    "projectId", projectA,
-                    "leaseEpoch", 99L,
-                    "eventType", "STEP_STARTED",
-                    "payload", Map.of("type", "STEP_STARTED", "stepName", "stale"))).statusCode()).isEqualTo(409);
+            var liveStreamResponse = clientA.getStreamAsync("/api/v1/projects/" + projectA + "/jobs/" + liveJobId + "/events?waitMs=6000")
+                    .get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(liveStreamResponse.statusCode()).isEqualTo(200);
 
-            assertThat(jobStore.complete(liveLease, "INCONCLUSIVE", "{\"outcome\":\"INCONCLUSIVE\"}")).isTrue();
-            HttpResponse<String> liveSse = liveStreamFuture.get(10, java.util.concurrent.TimeUnit.SECONDS);
-            assertThat(liveSse.statusCode()).isEqualTo(200);
-            assertThat(liveSse.body())
-                    .contains("event:RUN_QUEUED")
-                    .contains("event:STEP_STARTED")
-                    .contains("event:TOOL_CALL_START")
-                    .contains("get_metric_window")
-                    .contains("toolCallName")
-                    .contains("event:RUN_FINISHED")
-                    .contains("event:SNAPSHOT");
+            try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(
+                    liveStreamResponse.body(), StandardCharsets.UTF_8))) {
+                assertThat(clientA.bearerPost("/internal/v1/jobs/" + liveJobId + "/progress", INTERNAL_SECRET, Map.of(
+                        "projectId", projectA,
+                        "leaseEpoch", liveLease.epoch(),
+                        "eventType", "STEP_STARTED",
+                        "payload", Map.of("type", "STEP_STARTED", "stepName", "collect_evidence"))).statusCode()).isEqualTo(200);
+                assertThat(clientA.bearerPost("/internal/v1/jobs/" + liveJobId + "/progress", INTERNAL_SECRET, Map.of(
+                        "projectId", projectA,
+                        "leaseEpoch", liveLease.epoch(),
+                        "eventType", "TOOL_CALL_START",
+                        "payload", Map.of("type", "TOOL_CALL_START", "toolCallId", "tc-live-1", "toolCallName", "get_metric_window"))).statusCode()).isEqualTo(200);
+                assertThat(clientA.bearerPost("/internal/v1/jobs/" + liveJobId + "/progress", INTERNAL_SECRET, Map.of(
+                        "projectId", projectA,
+                        "leaseEpoch", 99L,
+                        "eventType", "STEP_STARTED",
+                        "payload", Map.of("type", "STEP_STARTED", "stepName", "stale"))).statusCode()).isEqualTo(409);
+
+                // Verify chunks arrive over the open HTTP stream BEFORE jobStore.complete() while job state is still RUNNING!
+                StringBuilder inFlightChunks = new StringBuilder();
+                try (var streamReaderPool = Executors.newSingleThreadExecutor()) {
+                    String preComplete = streamReaderPool.submit(() -> {
+                        String line;
+                        while ((line = reader.readLine()) != null) {
+                            inFlightChunks.append(line).append('\n');
+                            String cur = inFlightChunks.toString();
+                            if (cur.contains("event:RUN_QUEUED")
+                                    && cur.contains("event:STEP_STARTED")
+                                    && cur.contains("event:TOOL_CALL_START")
+                                    && cur.contains("get_metric_window")
+                                    && line.isEmpty()) {
+                                return cur;
+                            }
+                        }
+                        return inFlightChunks.toString();
+                    }).get(5, java.util.concurrent.TimeUnit.SECONDS);
+
+                    assertThat(jobStore.find(projectA, liveJobId).orElseThrow().state()).isEqualTo("RUNNING");
+                    assertThat(preComplete)
+                            .contains("event:RUN_QUEUED")
+                            .contains("event:STEP_STARTED")
+                            .contains("event:TOOL_CALL_START")
+                            .contains("toolCallName")
+                            .contains("get_metric_window")
+                            .doesNotContain("event:RUN_FINISHED");
+
+                    assertThat(jobStore.complete(liveLease, "INCONCLUSIVE", "{\"outcome\":\"INCONCLUSIVE\"}")).isTrue();
+                    String remainder = streamReaderPool.submit(() -> {
+                        StringBuilder tail = new StringBuilder();
+                        String line;
+                        while ((line = reader.readLine()) != null) {
+                            tail.append(line).append('\n');
+                        }
+                        return tail.toString();
+                    }).get(5, java.util.concurrent.TimeUnit.SECONDS);
+                    assertThat(remainder)
+                            .contains("event:RUN_FINISHED")
+                            .contains("event:SNAPSHOT");
+                }
+            }
 
             // 8. Test Lab approval gate, broken vs fixed fixtures
             JsonNode spec = readJson(clientA.postJson("/api/v1/projects/" + projectA + "/tests", Map.of(
@@ -663,10 +698,10 @@ class V1PostgreSqlEndToEndIntegrationTest {
             return getWithHeader(path, Map.of());
         }
 
-        java.util.concurrent.CompletableFuture<HttpResponse<String>> getAsync(String path) {
+        java.util.concurrent.CompletableFuture<HttpResponse<java.io.InputStream>> getStreamAsync(String path) {
             return client.sendAsync(
                     HttpRequest.newBuilder(URI.create(baseUrl + path)).GET().build(),
-                    HttpResponse.BodyHandlers.ofString());
+                    HttpResponse.BodyHandlers.ofInputStream());
         }
 
         HttpResponse<String> getWithHeader(String path, Map<String, String> headers) throws Exception {

@@ -44,6 +44,21 @@ class ConnectorDestinationPolicyTest {
                         host -> new InetAddress[] {InetAddress.getByName("127.0.0.1")}))
                 .isInstanceOf(SecurityException.class);
 
+        // Unapproved IPv6 ULA, loopback, and IPv4-mapped IPv6 are denied even with allowPrivateNetwork=true
+        for (String v6UrlAndIp : new String[] {"fd12:3456::1", "fc00::1", "::1"}) {
+            assertThatThrownBy(() -> policy.verifyDestination(
+                            "http://[" + v6UrlAndIp + "]:9090/api/v1/query",
+                            true,
+                            host -> new InetAddress[] {InetAddress.getByName(v6UrlAndIp)}))
+                    .as("Expected IPv6 private rejection for %s", v6UrlAndIp)
+                    .isInstanceOf(SecurityException.class);
+        }
+        assertThatThrownBy(() -> policy.verifyDestination(
+                        "http://mapped-v4.local:9090/api/v1/query",
+                        true,
+                        host -> new InetAddress[] {InetAddress.getByName("::ffff:127.0.0.1")}))
+                .isInstanceOf(SecurityException.class);
+
         // IMDS is unconditionally blocked regardless of allowlist or opt-in
         ConnectorDestinationPolicy imdsPolicy = new ConnectorDestinationPolicy("http://169.254.169.254");
         assertThatThrownBy(() -> imdsPolicy.verifyDestination(
