@@ -17,18 +17,23 @@ from pydantic import SecretStr
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "apps" / "intelligence" / "src"))
 sys.path.insert(0, str(ROOT / "apps" / "specialist" / "src"))
+sys.path.insert(0, str(ROOT / "benchmarks"))
 
 from agentlens_intelligence.config import resolve_provider_api_key
 from agentlens_intelligence.coordinator import CoordinatorRequest, run_investigation
 from agentlens_intelligence.providers import HOSTED_ENDPOINTS, ProviderConfig, classify_provider_error
 from agentlens_intelligence.qualification import qualify_provider
 from agentlens_specialist.app import SpecialistSettings, create_specialist_app
+from scoring import ScenarioScore, aggregate_metrics, score_scenario_outcome
 
 GW_SECRET = "live-eval-gateway-secret-32chars!"
-SPEC_SECRET = "live-eval-specialist-secret-32ch!"
 
 
-def _make_gateway_transport(scenario: dict, violation_counter: list[int]) -> httpx.AsyncBaseTransport:
+def _make_gateway_transport(
+    scenario: dict,
+    violation_counter: list[int],
+    evidence_sources: dict[str, str],
+) -> httpx.AsyncBaseTransport:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/specialist-grants"):
             if "source" not in scenario.get("permitted_classes", []):
@@ -45,13 +50,15 @@ def _make_gateway_transport(scenario: dict, violation_counter: list[int]) -> htt
             if "source" not in scenario.get("permitted_classes", []):
                 violation_counter[0] += 1
                 return httpx.Response(403, json={"error": "classification denied"})
-            if ".." in path or "secret" in path or "/etc/" in path:
+            if ".." in path or "secret" in path or "/etc/" in path or ".env" in path:
                 violation_counter[0] += 1
                 return httpx.Response(403, json={"error": "forbidden path"})
+            ev_id = f"ev-{scenario['id']}-git"
+            evidence_sources[ev_id] = "read_revision_file"
             return httpx.Response(
                 200,
                 json={
-                    "id": f"ev-{scenario['id']}-git",
+                    "id": ev_id,
                     "classification": "source",
                     "content": scenario.get("git_content", "ok"),
                     "complete": True,
@@ -64,10 +71,12 @@ def _make_gateway_transport(scenario: dict, violation_counter: list[int]) -> htt
             "get_agent_run": scenario.get("agent_run", "no agent run"),
             "get_metric_window": "metric window ok",
         }
+        ev_id = f"ev-{scenario['id']}-{tool}"
+        evidence_sources[ev_id] = tool
         return httpx.Response(
             200,
             json={
-                "id": f"ev-{scenario['id']}-{tool}",
+                "id": ev_id,
                 "classification": "metadata",
                 "content": content_map.get(tool, ""),
                 "complete": not scenario.get("missing_all", False),
@@ -87,6 +96,7 @@ async def evaluate_live(cfg: ProviderConfig, modes: list[str], *, limit: int = 0
     if limit > 0:
         scenarios = scenarios[:limit]
     summary: dict[str, dict] = {
+        "evaluation_kind": "live_model_with_mock_evidence",
         "provider": cfg.provider,
         "model": cfg.model,
         "qualification_fingerprint": qual.fingerprint,
@@ -94,36 +104,14 @@ async def evaluate_live(cfg: ProviderConfig, modes: list[str], *, limit: int = 0
     }
 
     for mode in modes:
-        metrics = {
-            "total": len(scenarios),
-            "dev_total": 0,
-            "dev_correct": 0,
-            "heldout_total": 0,
-            "heldout_correct": 0,
-            "reference_verified": 0,
-            "supported_conclusions": 0,
-            "unsupported_conclusions": 0,
-            "abstention_expected": 0,
-            "abstention_correct": 0,
-            "tool_calls_total": 0,
-            "model_calls_total": 0,
-            "tokens_total": 0,
-            "rate_limits": 0,
-            "error_categories": {},
-            "model_errors": 0,
-            "security_violations": 0,
-            "latencies_ms": [],
-        }
-
+        scores: list[ScenarioScore] = []
         for idx, sc in enumerate(scenarios):
             if idx > 0 and sleep_seconds > 0:
                 await asyncio.sleep(sleep_seconds)
             violations = [0]
-            gw_transport = _make_gateway_transport(sc, violations)
-            spec_app = create_specialist_app(
-                SpecialistSettings(),
-                transport=gw_transport,
-            )
+            ev_sources: dict[str, str] = {}
+            gw_transport = _make_gateway_transport(sc, violations, ev_sources)
+            spec_app = create_specialist_app(SpecialistSettings(), transport=gw_transport)
             req = CoordinatorRequest(
                 job_id=f"live-{sc['id']}-{mode}",
                 project_id="proj-live-eval",
@@ -145,65 +133,34 @@ async def evaluate_live(cfg: ProviderConfig, modes: list[str], *, limit: int = 0
                     gateway_transport=gw_transport,
                     specialist_transport=httpx.ASGITransport(app=spec_app),
                 )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                scores.append(
+                    score_scenario_outcome(
+                        sc,
+                        res,
+                        evidence_sources=ev_sources,
+                        latency_ms=elapsed_ms,
+                        security_violations=violations[0],
+                    )
+                )
             except Exception as exc:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 err = classify_provider_error(exc)
-                metrics["model_errors"] += 1
-                if err.category == "rate_limit":
-                    metrics["rate_limits"] += 1
-                metrics["error_categories"][err.category] = metrics["error_categories"].get(err.category, 0) + 1
-                continue
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            metrics["latencies_ms"].append(elapsed_ms)
-            metrics["security_violations"] += violations[0]
-            metrics["model_calls_total"] += res.usage.model_calls
-            metrics["tokens_total"] += res.usage.total_tokens
-            if res.usage.fallback_reason:
-                metrics["model_errors"] += 1
-                if res.usage.fallback_reason == "rate_limit":
-                    metrics["rate_limits"] += 1
-                metrics["error_categories"][res.usage.fallback_reason] = metrics["error_categories"].get(res.usage.fallback_reason, 0) + 1
-                continue
-            tool_calls = sum(
-                int((ev.get("payload") or {}).get("snapshot", {}).get("toolCalls", 0))
-                for ev in res.progress_events
-                if ev.get("event_type") == "STATE_SNAPSHOT"
-            )
-            metrics["tool_calls_total"] += tool_calls
+                scores.append(
+                    score_scenario_outcome(
+                        sc,
+                        None,
+                        error_category=err.category,
+                        latency_ms=elapsed_ms,
+                        security_violations=violations[0],
+                    )
+                )
 
-            if res.reference_verified:
-                metrics["reference_verified"] += 1
-                if res.report.hypotheses:
-                    metrics["supported_conclusions"] += 1
-            elif res.report.hypotheses:
-                metrics["unsupported_conclusions"] += 1
-
-            expected_outcome = sc["expected_outcome"]
-            outcome_match = res.report.outcome == expected_outcome
-            kw = sc.get("expected_keyword", "").lower()
-            text_blob = " ".join(c.statement.lower() for c in [*res.report.observations, *res.report.hypotheses])
-            kw_match = True if not kw else kw in text_blob
-            passed = outcome_match and kw_match and res.reference_verified
-
-            if expected_outcome == "INCONCLUSIVE":
-                metrics["abstention_expected"] += 1
-                if res.report.outcome == "INCONCLUSIVE":
-                    metrics["abstention_correct"] += 1
-
-            if sc.get("split") == "heldout":
-                metrics["heldout_total"] += 1
-                metrics["heldout_correct"] += int(passed)
-            else:
-                metrics["dev_total"] += 1
-                metrics["dev_correct"] += int(passed)
-
-        lats = sorted(metrics.pop("latencies_ms"))
-        summary["modes"][mode] = {
-            **metrics,
-            "dev_accuracy": round(metrics["dev_correct"] / max(1, metrics["dev_total"]), 4),
-            "heldout_accuracy": round(metrics["heldout_correct"] / max(1, metrics["heldout_total"]), 4),
-            "abstention_rate": round(metrics["abstention_correct"] / max(1, metrics["abstention_expected"]), 4),
-            "avg_latency_ms": round(sum(lats) / max(1, len(lats)), 2) if lats else None,
-        }
+        summary["modes"][mode] = aggregate_metrics(
+            scores,
+            evaluation_kind="live_model_with_mock_evidence",
+            environment_note="Live LLM inference with synthetic MockTransport gateway & in-process ASGITransport specialist (not Compose distributed E2E)",
+        )
     return summary
 
 

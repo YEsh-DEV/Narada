@@ -139,6 +139,8 @@ def run() -> None:
     override_file.write_text(
         f"""services:
   core-api:
+    environment:
+      AGENTLENS_PROBES_INTERVAL_MS: "2000"
     volumes:
       - {repos_dir}:/repos:ro
 """,
@@ -251,25 +253,29 @@ def run() -> None:
             "targetUrl": "/repos/paycore",
             "allowPrivateNetwork": True,
         }, expected=(201,))
-        bad_conn = api.json("POST", f"/api/v1/projects/{project_id}/connections", {
+        # Verify unapproved private destination is rejected (403) even when OWNER sets allowPrivateNetwork=true
+        api.request("POST", f"/api/v1/projects/{project_id}/connections", {
             "serviceId": service_id,
             "environment": "staging",
             "kind": "PROMETHEUS",
-            "name": "prom-unreachable",
+            "name": "prom-unapproved",
             "targetUrl": "http://127.0.0.1:59999",
             "allowPrivateNetwork": True,
-        }, expected=(201,))
-
-        # Verify unreachable connector records explicit UNAVAILABLE/UNKNOWN status
-        bad_check = api.json("POST", f"/api/v1/projects/{project_id}/connections/{bad_conn['id']}/check")
-        assert bad_check["lastStatus"] in {"UNKNOWN", "UNHEALTHY"}, f"Expected failure status: {bad_check}"
+        }, expected=(403,))
 
         # Missing telemetry produces UNKNOWN on evaluateService before sufficient observations
         api.json("POST", f"/api/v1/projects/{project_id}/rules", {
             "serviceId": service_id,
             "environment": "staging",
             "kind": "HTTP_ERROR_RATE",
-            "config": {"maxErrorRate": 0.1, "minSamples": 2},
+            "config": {"maxErrorRate": 0.1, "minSamples": 1, "minRequestRate": 0.01},
+            "cooldownSeconds": 60,
+        }, expected=(201,))
+        api.json("POST", f"/api/v1/projects/{project_id}/rules", {
+            "serviceId": service_id,
+            "environment": "staging",
+            "kind": "LATENCY_P95",
+            "config": {"maxP95Ms": 300.0, "minSamples": 1},
             "cooldownSeconds": 60,
         }, expected=(201,))
         pre_eval = api.request("POST", f"/api/v1/projects/{project_id}/services/{service_id}/evaluate?environment=staging", {})
@@ -315,13 +321,27 @@ def run() -> None:
                 time.sleep(2.0)
         assert prom_ok and loki_ok, f"Observability check failed: prom={p_chk}, loki={l_chk}"
 
-        # Trigger 3 health failure probes -> verify 1 grouped incident
+        # Verify HealthProbeScheduler automatically creates Prometheus metric incident(s) without manual /check on metrics
+        metric_deadline = time.monotonic() + 20.0
+        auto_metric_incidents: list[dict] = []
+        while time.monotonic() < metric_deadline:
+            _http_call("http://127.0.0.1:8090/settle", "POST")
+            cur_incidents = api.json("GET", f"/api/v1/projects/{project_id}/incidents")["items"]
+            if any(i["fingerprint"].startswith(("error-rate:", "latency:")) for i in cur_incidents):
+                auto_metric_incidents = cur_incidents
+                break
+            time.sleep(2.0)
+        assert auto_metric_incidents, f"Expected automatic Prometheus detection incident: {api.json('GET', f'/api/v1/projects/{project_id}/incidents')}"
+        print(f"[compose] Automatic Prometheus detection PASS: {len(auto_metric_incidents)} metric incident(s) opened")
+
+        # Trigger health failure probes -> verify PayCore incident groups cleanly
         api.json("POST", f"/api/v1/projects/{project_id}/connections/{health_conn['id']}/check")
         api.json("POST", f"/api/v1/projects/{project_id}/connections/{health_conn['id']}/check")
         api.json("POST", f"/api/v1/projects/{project_id}/connections/{health_conn['id']}/check")
         incidents = api.json("GET", f"/api/v1/projects/{project_id}/incidents")["items"]
-        assert len(incidents) == 1, f"Expected 1 grouped incident, got {len(incidents)}"
-        inc_id = incidents[0]["id"]
+        health_inc = [i for i in incidents if i["fingerprint"].startswith("health:")]
+        assert len(health_inc) == 1, f"Expected 1 grouped health incident, got {incidents}"
+        inc_id = health_inc[0]["id"]
 
         # Trigger investigation via RabbitMQ -> Intelligence -> MCP -> Prometheus + Loki + A2A Specialist -> Persisted findings
         job_id = api.json("POST", f"/api/v1/projects/{project_id}/incidents/{inc_id}/investigations", {}, expected=(202,))["jobId"]
@@ -337,9 +357,12 @@ def run() -> None:
         assert "Connection refused" in ev_text or "wrong-db-host" in ev_text, f"Expected real Loki log content: {ev_text}"
         assert "git:paycore@" in ev_text, f"Expected pinned Git snapshot: {ev_text}"
 
-        # Verify AG-UI SSE replay + Last-Event-ID incremental filtering
-        _, full_sse = api.request("GET", f"/api/v1/projects/{project_id}/jobs/{job_id}/events")
+        # Verify AG-UI SSE replay + Last-Event-ID incremental filtering & SDK event payloads
+        _, full_sse = api.request("GET", f"/api/v1/projects/{project_id}/jobs/{job_id}/events?waitMs=0")
         assert b"event:RUN_QUEUED" in full_sse and b"event:SNAPSHOT" in full_sse
+        sse_lines = full_sse.decode("utf-8").splitlines()
+        data_objs = [json.loads(line[5:].strip()) for line in sse_lines if line.startswith("data:")]
+        assert data_objs and all("type" in obj for obj in data_objs), f"Expected SDK-valid AG-UI JSON frames: {data_objs}"
 
         # Capsule export & CLI digest check
         capsule = api.json("POST", f"/api/v1/projects/{project_id}/incidents/{inc_id}/capsules", {}, expected=(201,))

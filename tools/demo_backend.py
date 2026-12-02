@@ -243,6 +243,7 @@ def run_demo() -> None:
             "AGENTLENS_INTERNAL_BEARER_SECRET": internal_secret,
             "AGENTLENS_INTERNAL_INTELLIGENCE_URL": f"http://127.0.0.1:{intel_port}/internal/v1/coordinator/investigations",
             "AGENTLENS_GIT_ALLOWED_ROOTS": str(git_roots),
+            "AGENTLENS_CONNECTORS_ALLOWED_PRIVATE_TARGETS": f"http://127.0.0.1:{stub_port}",
             "AGENTLENS_BOOTSTRAP_USERNAME": admin_user,
             "AGENTLENS_BOOTSTRAP_PASSWORD_HASH": admin_hash,
         })
@@ -311,9 +312,13 @@ def run_demo() -> None:
         assert job_a_view["referenceVerified"] is True
         assert job_a_view["result"]["specialist_task_id"], "Expected real A2A specialist task ID"
 
-        _, sse_raw = api.request("GET", f"/api/v1/projects/{project_id}/jobs/{job_a}/events")
+        _, sse_raw = api.request("GET", f"/api/v1/projects/{project_id}/jobs/{job_a}/events?waitMs=0")
         sse_text = sse_raw.decode("utf-8")
         assert "event:RUN_QUEUED" in sse_text and "event:SNAPSHOT" in sse_text
+        for line in sse_text.splitlines():
+            if line.startswith("data:"):
+                parsed_ev = json.loads(line[5:].strip())
+                assert "type" in parsed_ev, f"Expected SDK-valid AG-UI payload with type: {parsed_ev}"
 
         ev_list = api.json("GET", f"/api/v1/projects/{project_id}/jobs/{job_a}/evidence")
         assert any("git:paycore@" in str(ev) for ev in ev_list), "Missing pinned Git evidence snapshot"
