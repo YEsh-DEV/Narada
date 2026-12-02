@@ -16,7 +16,7 @@ from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
-from agentlens_intelligence.providers import ProviderConfig, create_model
+from agentlens_intelligence.providers import ProviderConfig, classify_provider_error, create_model
 from agentlens_intelligence.reports import Evidence, InvestigationReport, JobScope, validate_references
 
 
@@ -60,18 +60,20 @@ def _extract_tool_call_id(tc: Any) -> str:
 
 async def verify_transport_boundaries() -> list[QualificationCheckResult]:
     """Exercise provider-facing HTTP boundaries against a controlled local HTTP test server."""
+    from langchain_google_genai import ChatGoogleGenerativeAI
     from langchain_ollama import ChatOllama
     from langchain_openai import ChatOpenAI
 
     retry_transient_attempts = 0
     retry_exhaust_attempts = 0
+    gemini_roundtrip_turns = 0
     lock = threading.Lock()
 
     class _ProbeHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
-            nonlocal retry_transient_attempts, retry_exhaust_attempts
+            nonlocal retry_transient_attempts, retry_exhaust_attempts, gemini_roundtrip_turns
             length = int(self.headers.get("Content-Length", "0") or "0")
-            _ = self.rfile.read(length)
+            raw_req = self.rfile.read(length)
 
             if self.path == "/malformed-json/api/chat":
                 payload = json.dumps({
@@ -139,6 +141,84 @@ async def verify_transport_boundaries() -> list[QualificationCheckResult]:
                 self.send_response(503)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+                return
+
+            if self.path.startswith("/gemini-ok/v1beta/models/"):
+                if self.headers.get("x-goog-api-key") != "gemini-controlled-http-fixture":
+                    self.send_response(401)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body_doc = json.loads(raw_req.decode("utf-8") or "{}")
+                parts_flat = [
+                    part
+                    for turn in body_doc.get("contents", [])
+                    for part in turn.get("parts", [])
+                ]
+                has_tool_resp = any("functionResponse" in p for p in parts_flat)
+                with lock:
+                    gemini_roundtrip_turns += 1
+                if has_tool_resp:
+                    resp_part: dict[str, Any] = {"text": "Observed CRITICAL alert in ev-qual-1"}
+                else:
+                    resp_part = {"functionCall": {"name": "probe_incident", "args": {}}}
+                payload = json.dumps({
+                    "candidates": [{
+                        "content": {"role": "model", "parts": [resp_part]},
+                        "finishReason": "STOP",
+                    }],
+                    "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 7, "totalTokenCount": 19},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            if self.path.startswith("/gemini-rate/"):
+                payload = json.dumps({
+                    "error": {"code": 429, "message": "Rate limit hit. Retry in 5s.", "status": "RESOURCE_EXHAUSTED"}
+                }).encode("utf-8")
+                self.send_response(429)
+                self.send_header("Retry-After", "5")
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            if self.path.startswith("/gemini-quota/"):
+                payload = json.dumps({
+                    "error": {"code": 429, "message": "Exceeded your current quota (quota_exceeded).", "status": "RESOURCE_EXHAUSTED"}
+                }).encode("utf-8")
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            if self.path.startswith("/gemini-auth/"):
+                payload = json.dumps({
+                    "error": {"code": 401, "message": "API key not valid.", "status": "UNAUTHENTICATED"}
+                }).encode("utf-8")
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+
+            if self.path.startswith("/gemini-model404/"):
+                payload = json.dumps({
+                    "error": {"code": 404, "message": "models/nonexistent is not found", "status": "NOT_FOUND"}
+                }).encode("utf-8")
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
                 return
 
             self.send_response(404)
@@ -275,6 +355,79 @@ async def verify_transport_boundaries() -> list[QualificationCheckResult]:
                 execution_kind="controlled_http_fixture",
             )
         )
+
+        # 5. Gemini HTTP transport, x-goog-api-key header, tool round-trip & error taxonomy
+        gemini_transport_ok = False
+        try:
+            @tool
+            def probe_incident() -> str:
+                """Return probe incident summary."""
+                return '{"id":"ev-qual-1","status":"CRITICAL"}'
+
+            gemini_ok_model = ChatGoogleGenerativeAI(
+                model="gemini-2.5-flash",
+                google_api_key=SecretStr("gemini-controlled-http-fixture"),
+                base_url=f"http://127.0.0.1:{port}/gemini-ok",
+                temperature=0,
+                max_output_tokens=256,
+                timeout=3.0,
+                max_retries=0,
+                client_args={"trust_env": False},
+            ).bind_tools([probe_incident])
+            first_msg = HumanMessage(content="Call probe_incident before replying.")
+            tc_reply = await gemini_ok_model.ainvoke([first_msg])
+            tcs = getattr(tc_reply, "tool_calls", None) or []
+            roundtrip_ok = False
+            if tcs and tcs[0].get("name") == "probe_incident":
+                tmsg = ToolMessage(
+                    content=str(probe_incident.invoke(tcs[0].get("args") or {})),
+                    tool_call_id=_extract_tool_call_id(tcs[0]),
+                    name="probe_incident",
+                )
+                second_reply = await gemini_ok_model.ainvoke([first_msg, tc_reply, tmsg])
+                usage = getattr(second_reply, "usage_metadata", None) or {}
+                roundtrip_ok = (
+                    gemini_roundtrip_turns == 2
+                    and "CRITICAL" in str(getattr(second_reply, "content", ""))
+                    and usage.get("total_tokens") == 19
+                )
+
+            expected_categories = [
+                ("/gemini-rate", "rate_limit", True),
+                ("/gemini-quota", "quota_exhausted", False),
+                ("/gemini-auth", "invalid_credentials", False),
+                ("/gemini-model404", "unsupported_model", False),
+            ]
+            taxonomy_ok = True
+            for prefix, expected_cat, expected_retry in expected_categories:
+                err_model = ChatGoogleGenerativeAI(
+                    model="gemini-2.5-flash",
+                    google_api_key=SecretStr("gemini-controlled-http-fixture"),
+                    base_url=f"http://127.0.0.1:{port}{prefix}",
+                    timeout=3.0,
+                    max_retries=0,
+                    client_args={"trust_env": False},
+                )
+                classified = None
+                try:
+                    await err_model.ainvoke("hi")
+                except Exception as exc:
+                    classified = classify_provider_error(exc)
+                if classified is None or classified.category != expected_cat or classified.retryable != expected_retry:
+                    taxonomy_ok = False
+                    break
+            gemini_transport_ok = roundtrip_ok and taxonomy_ok
+        except Exception:
+            gemini_transport_ok = False
+
+        results.append(
+            QualificationCheckResult(
+                name="gemini_transport_and_error_classification",
+                passed=gemini_transport_ok,
+                detail="Verified x-goog-api-key header, Gemini tool round-trip usageMetadata, and 429/quota/401/404 classification",
+                execution_kind="controlled_http_fixture",
+            )
+        )
     finally:
         server.shutdown()
         server.server_close()
@@ -330,6 +483,15 @@ async def qualify_provider(
                 models = [m.get("name", "") for m in resp.json().get("models", [])]
                 if config.model not in models and f"{config.model}:latest" not in models:
                     raise RuntimeError(f"Model {config.model} not found in /api/tags")
+            elif config.provider == "gemini":
+                key = config.api_key.get_secret_value() if config.api_key else ""
+                model_path = config.model if config.model.startswith("models/") else f"models/{config.model}"
+                resp = await client.get(
+                    f"{config.endpoint.rstrip('/')}/v1beta/{model_path}",
+                    headers={"x-goog-api-key": key},
+                )
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"Gemini /v1beta/{model_path} HTTP {resp.status_code}")
             else:
                 key = config.api_key.get_secret_value() if config.api_key else ""
                 resp = await client.get(

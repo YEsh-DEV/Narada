@@ -459,6 +459,7 @@ def test_qualification_suite_verifies_capabilities_and_abstention() -> None:
         "timeout_handling",
         "connection_failure_handling",
         "bounded_retry_handling",
+        "gemini_transport_and_error_classification",
     }
 
     failing = _QualifiedModel(messages=iter([

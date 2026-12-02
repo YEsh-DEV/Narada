@@ -661,6 +661,7 @@ langchain-google-genai==4.5.3 \
     --hash=sha256:109694b0425cec252fa12f722dab31898543d75f362826f12d902bfb96439056 \
     --hash=sha256:a68e4f605ead52670d64fcc7923caa96edc0894d8d75d7aa0ae4591106a25260
     # via
+    #   -r apps/intelligence/pyproject.toml
     #   deepagents
 langchain-ollama==1.2.0 \
     --hash=sha256:779e1d9c8c74a9bd870f3a464028e14fc29a8b3e54e0cdd14965c6e200009362 \

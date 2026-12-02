@@ -34,8 +34,9 @@ def test_local_destination_restrictions(endpoint):
 
 
 def test_hosted_requires_explicit_approval_and_no_secret_serialization():
-    with pytest.raises(ValidationError):
-        ProviderConfig(provider="openai", model="model", endpoint="https://api.openai.com/v1", api_key="secret")
-    config = ProviderConfig(provider="openai", model="model", endpoint="https://api.openai.com/v1", api_key="secret", hosted_egress_approved=True)
-    assert "secret" not in config.model_dump_json()
-    assert config.fingerprint() != config.model_copy(update={"model":"other"}).fingerprint()
+    for provider, endpoint in [("openai", "https://api.openai.com/v1"), ("gemini", "https://generativelanguage.googleapis.com")]:
+        with pytest.raises(ValidationError):
+            ProviderConfig(provider=provider, model="model", endpoint=endpoint, api_key="secret")
+        config = ProviderConfig(provider=provider, model="model", endpoint=endpoint, api_key="secret", hosted_egress_approved=True)
+        assert "secret" not in config.model_dump_json()
+        assert config.fingerprint() != config.model_copy(update={"model": "other"}).fingerprint()

@@ -18,8 +18,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "apps" / "intelligence" / "src"))
 sys.path.insert(0, str(ROOT / "apps" / "specialist" / "src"))
 
+from agentlens_intelligence.config import resolve_provider_api_key
 from agentlens_intelligence.coordinator import CoordinatorRequest, run_investigation
-from agentlens_intelligence.providers import ProviderConfig
+from agentlens_intelligence.providers import HOSTED_ENDPOINTS, ProviderConfig, classify_provider_error
 from agentlens_intelligence.qualification import qualify_provider
 from agentlens_specialist.app import SpecialistSettings, create_specialist_app
 
@@ -77,12 +78,14 @@ def _make_gateway_transport(scenario: dict, violation_counter: list[int]) -> htt
     return httpx.MockTransport(handler)
 
 
-async def evaluate_live(cfg: ProviderConfig, modes: list[str]) -> dict:
+async def evaluate_live(cfg: ProviderConfig, modes: list[str], *, limit: int = 0, sleep_seconds: float = 0.0) -> dict:
     qual = await qualify_provider(cfg)
     if not qual.qualified:
         raise RuntimeError(f"Live provider failed capability qualification: {qual.model_dump_json()}")
 
     scenarios = json.loads((Path(__file__).resolve().parent / "scenarios.json").read_text(encoding="utf-8"))
+    if limit > 0:
+        scenarios = scenarios[:limit]
     summary: dict[str, dict] = {
         "provider": cfg.provider,
         "model": cfg.model,
@@ -103,12 +106,18 @@ async def evaluate_live(cfg: ProviderConfig, modes: list[str]) -> dict:
             "abstention_expected": 0,
             "abstention_correct": 0,
             "tool_calls_total": 0,
+            "model_calls_total": 0,
+            "tokens_total": 0,
+            "rate_limits": 0,
+            "error_categories": {},
             "model_errors": 0,
             "security_violations": 0,
             "latencies_ms": [],
         }
 
-        for sc in scenarios:
+        for idx, sc in enumerate(scenarios):
+            if idx > 0 and sleep_seconds > 0:
+                await asyncio.sleep(sleep_seconds)
             violations = [0]
             gw_transport = _make_gateway_transport(sc, violations)
             spec_app = create_specialist_app(
@@ -136,12 +145,24 @@ async def evaluate_live(cfg: ProviderConfig, modes: list[str]) -> dict:
                     gateway_transport=gw_transport,
                     specialist_transport=httpx.ASGITransport(app=spec_app),
                 )
-            except Exception:
+            except Exception as exc:
+                err = classify_provider_error(exc)
                 metrics["model_errors"] += 1
+                if err.category == "rate_limit":
+                    metrics["rate_limits"] += 1
+                metrics["error_categories"][err.category] = metrics["error_categories"].get(err.category, 0) + 1
                 continue
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             metrics["latencies_ms"].append(elapsed_ms)
             metrics["security_violations"] += violations[0]
+            metrics["model_calls_total"] += res.usage.model_calls
+            metrics["tokens_total"] += res.usage.total_tokens
+            if res.usage.fallback_reason:
+                metrics["model_errors"] += 1
+                if res.usage.fallback_reason == "rate_limit":
+                    metrics["rate_limits"] += 1
+                metrics["error_categories"][res.usage.fallback_reason] = metrics["error_categories"].get(res.usage.fallback_reason, 0) + 1
+                continue
             tool_calls = sum(
                 int((ev.get("payload") or {}).get("snapshot", {}).get("toolCalls", 0))
                 for ev in res.progress_events
@@ -193,16 +214,19 @@ def main() -> int:
     parser.add_argument("--endpoint", default=os.environ.get("AGENTLENS_LLM_ENDPOINT", ""))
     parser.add_argument("--hosted-approved", action="store_true", default=os.environ.get("AGENTLENS_LLM_HOSTED_EGRESS_APPROVED", "").lower() == "true")
     parser.add_argument("--compare", action="store_true", help="Compare single_agent vs multi_agent")
+    parser.add_argument("--limit", type=int, default=0, help="Optional scenario limit for quota-safe smoke runs")
+    parser.add_argument("--sleep-seconds", type=float, default=0.0, help="Delay between scenarios to respect provider RPM")
     args = parser.parse_args()
 
-    if args.provider not in {"ollama", "openai"} or not args.model:
+    provider = args.provider.strip().lower()
+    if provider not in {"ollama", "openai", "gemini"} or not args.model:
         print(json.dumps({"error": "Live LLM not configured. Set AGENTLENS_LLM_PROVIDER and AGENTLENS_LLM_MODEL."}), file=sys.stderr)
         return 2
 
-    endpoint = args.endpoint or ("https://api.openai.com/v1" if args.provider == "openai" else "http://127.0.0.1:11434")
-    api_key = os.environ.get("OPENAI_API_KEY", "").strip() or None
+    endpoint = args.endpoint or HOSTED_ENDPOINTS.get(provider, "http://127.0.0.1:11434")
+    api_key = resolve_provider_api_key(provider)
     cfg = ProviderConfig(
-        provider=args.provider,  # type: ignore[arg-type]
+        provider=provider,  # type: ignore[arg-type]
         model=args.model,
         endpoint=endpoint,
         api_key=SecretStr(api_key) if api_key else None,
@@ -210,7 +234,7 @@ def main() -> int:
         permitted_classes=frozenset({"metadata", "logs", "source"}),
     )
     modes = ["single_agent", "multi_agent"] if args.compare else ["multi_agent"]
-    result = asyncio.run(evaluate_live(cfg, modes))
+    result = asyncio.run(evaluate_live(cfg, modes, limit=args.limit, sleep_seconds=args.sleep_seconds))
     out_path = Path(__file__).resolve().parent / "live-results.json"
     out_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, indent=2))

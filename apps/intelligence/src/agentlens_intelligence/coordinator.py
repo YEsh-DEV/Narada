@@ -1,6 +1,8 @@
 """Bounded investigation coordinator with MCP evidence, optional A2A delegation, and deterministic fallback."""
 
+import asyncio
 import json
+import re
 from typing import Any, Awaitable, Callable, Literal
 
 from deepagents import create_deep_agent
@@ -22,7 +24,7 @@ from agentlens_intelligence.mcp_tools import (
     build_mcp_server,
     open_mcp_client_session,
 )
-from agentlens_intelligence.providers import ProviderConfig, create_model
+from agentlens_intelligence.providers import ProviderConfig, classify_provider_error, create_model
 from agentlens_intelligence.reports import (
     Claim,
     Evidence,
@@ -55,6 +57,15 @@ class ProposedAssertion(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class UsageMetrics(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    model_calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    fallback_reason: str | None = None
+
+
 class CoordinatorResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -68,6 +79,7 @@ class CoordinatorResponse(BaseModel):
     suggested_assertions: list[ProposedAssertion]
     progress_events: list[dict[str, Any]]
     specialist_task_id: str | None = None
+    usage: UsageMetrics = Field(default_factory=UsageMetrics)
 
 
 async def run_investigation(
@@ -171,7 +183,7 @@ async def run_investigation(
             specialist_client=a2a_client,
             multi_agent=(req.mode == "multi_agent"),
         )
-        report = await _synthesize_report(req, budget.collected, missing_sources, llm_override, agent_tools)
+        report, usage = await _synthesize_report(req, budget.collected, missing_sources, llm_override, agent_tools)
 
     verified = True
     try:
@@ -187,8 +199,15 @@ async def run_investigation(
 
     assertions = _propose_assertions(budget.collected)
     tracker.finish_step("synthesize_findings", {"outcome": report.outcome, "verified": verified})
-    tracker.emit_snapshot({"outcome": report.outcome, "evidenceCount": len(budget.collected), "toolCalls": budget.calls_made})
-    tracker.finish_run({"outcome": report.outcome, "evidenceCount": len(budget.collected), "toolCalls": budget.calls_made})
+    snapshot_state = {
+        "outcome": report.outcome,
+        "evidenceCount": len(budget.collected),
+        "toolCalls": budget.calls_made,
+        "modelCalls": usage.model_calls,
+        "totalTokens": usage.total_tokens,
+    }
+    tracker.emit_snapshot(snapshot_state)
+    tracker.finish_run(snapshot_state)
 
     return CoordinatorResponse(
         job_id=req.job_id,
@@ -200,6 +219,7 @@ async def run_investigation(
         suggested_assertions=assertions,
         progress_events=tracker.events,
         specialist_task_id=specialist_task_id,
+        usage=usage,
     )
 
 
@@ -277,13 +297,53 @@ def build_restricted_deep_agent(model: BaseChatModel, tools: list[Any]) -> Any:
     )
 
 
+def _extract_usage(messages: list[Any], default_calls: int = 1) -> UsageMetrics:
+    calls = 0
+    input_tokens = 0
+    output_tokens = 0
+    total_tokens = 0
+    for msg in messages:
+        usage = getattr(msg, "usage_metadata", None)
+        if not isinstance(usage, dict):
+            resp_meta = getattr(msg, "response_metadata", None)
+            if isinstance(resp_meta, dict):
+                usage = resp_meta.get("token_usage") or resp_meta.get("usage_metadata")
+        if isinstance(usage, dict):
+            calls += 1
+            in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+            out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+            tot_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+            input_tokens += in_tok
+            output_tokens += out_tok
+            total_tokens += tot_tok
+    return UsageMetrics(
+        model_calls=calls or default_calls,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
+    )
+
+
+def _extract_json_report(raw_text: str) -> InvestigationReport:
+    cleaned = raw_text.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.DOTALL)
+    if fence:
+        cleaned = fence.group(1)
+    elif not cleaned.startswith("{"):
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            cleaned = cleaned[start : end + 1]
+    return InvestigationReport.model_validate_json(cleaned)
+
+
 async def _synthesize_report(
     req: CoordinatorRequest,
     evidence: list[Evidence],
     missing_sources: list[str],
     llm_override: Any | None,
     agent_tools: list[Any] | None = None,
-) -> InvestigationReport:
+) -> tuple[InvestigationReport, UsageMetrics]:
     if req.mode != "deterministic" and (llm_override is not None or req.provider_config is not None):
         model = llm_override if llm_override is not None else create_model(req.provider_config)
         summary_lines = [
@@ -301,29 +361,40 @@ async def _synthesize_report(
         try:
             if isinstance(model, BaseChatModel):
                 agent = build_restricted_deep_agent(model, agent_tools or [])
-                result = await agent.ainvoke(
-                    {"messages": [("user", prompt)]},
-                    config={"recursion_limit": 10},
+                result = await asyncio.wait_for(
+                    agent.ainvoke(
+                        {"messages": [("user", prompt)]},
+                        config={"recursion_limit": 10},
+                    ),
+                    timeout=22.0,
                 )
+                messages = result.get("messages") or []
+                usage = _extract_usage(messages, default_calls=1)
+                if usage.total_tokens > 24_000:
+                    raise ValueError("Model token budget exceeded")
                 structured = result.get("structured_response")
                 if isinstance(structured, InvestigationReport):
-                    return structured
-                messages = result.get("messages") or []
+                    return structured, usage
                 if messages:
                     text = getattr(messages[-1], "content", str(messages[-1]))
-                    return InvestigationReport.model_validate_json(text)
+                    return _extract_json_report(str(text)), usage
             structured = model.with_structured_output(InvestigationReport) if hasattr(model, "with_structured_output") else None
             if structured is not None:
-                parsed = await structured.ainvoke(prompt)
+                parsed = await asyncio.wait_for(structured.ainvoke(prompt), timeout=22.0)
                 if isinstance(parsed, InvestigationReport):
-                    return parsed
-            raw = await model.ainvoke(prompt)
+                    return parsed, UsageMetrics(model_calls=1)
+            raw = await asyncio.wait_for(model.ainvoke(prompt), timeout=22.0)
+            usage = _extract_usage([raw], default_calls=1)
             text = raw.content if hasattr(raw, "content") else str(raw)
-            return InvestigationReport.model_validate_json(text)
-        except Exception:
-            pass
+            return _extract_json_report(str(text)), usage
+        except Exception as exc:
+            err = classify_provider_error(exc)
+            return _deterministic_summary_report(evidence, missing_sources), UsageMetrics(
+                model_calls=1,
+                fallback_reason=err.category,
+            )
 
-    return _deterministic_summary_report(evidence, missing_sources)
+    return _deterministic_summary_report(evidence, missing_sources), UsageMetrics()
 
 
 def _deterministic_summary_report(evidence: list[Evidence], missing_sources: list[str]) -> InvestigationReport:

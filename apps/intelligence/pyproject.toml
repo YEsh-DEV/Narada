@@ -14,6 +14,7 @@ dependencies = [
     "deepagents==0.7.44",
     "fastapi==0.128.0",
     "httpx==0.28.1",
+    "langchain-google-genai==4.5.3",
     "langchain-ollama==1.2.0",
     "langchain-openai==1.8.5",
     "langgraph==1.2.25",

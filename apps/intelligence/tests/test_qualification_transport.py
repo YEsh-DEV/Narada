@@ -202,6 +202,7 @@ def test_transport_boundary_probes_verify_timeout_connection_malformed_and_retri
         "timeout_handling",
         "connection_failure_handling",
         "bounded_retry_handling",
+        "gemini_transport_and_error_classification",
     }
     assert all(c.passed and c.execution_kind == "controlled_http_fixture" for c in checks), checks
 
@@ -262,3 +263,162 @@ def test_provider_config_egress_and_destination_policy_enforcement() -> None:
             model="qwen2.5:7b-instruct",
             endpoint="http://8.8.8.8:11434",
         )
+
+
+def test_gemini_config_key_conflict_and_egress_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agentlens_intelligence.config import Settings, resolve_provider_api_key
+
+    # Gemini disabled until hosted_egress_approved=True and origin matches official API
+    with pytest.raises(ValidationError):
+        ProviderConfig(
+            provider="gemini",
+            model="gemini-2.5-flash",
+            endpoint="https://generativelanguage.googleapis.com",
+            hosted_egress_approved=False,
+            api_key=SecretStr("AIzaFakePlaceholderKey123456"),
+        )
+    with pytest.raises(ValidationError):
+        ProviderConfig(
+            provider="gemini",
+            model="gemini-2.5-flash",
+            endpoint="https://evil.example.com",
+            hosted_egress_approved=True,
+            api_key=SecretStr("AIzaFakePlaceholderKey123456"),
+        )
+
+    assert resolve_provider_api_key("gemini", {"GEMINI_API_KEY": "k1", "GOOGLE_API_KEY": ""}) == "k1"
+    with pytest.raises(ValueError, match="Conflicting"):
+        resolve_provider_api_key("gemini", {"GEMINI_API_KEY": "k1", "GOOGLE_API_KEY": "k2"})
+
+    monkeypatch.setenv("AGENTLENS_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("AGENTLENS_LLM_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("AGENTLENS_LLM_HOSTED_EGRESS_APPROVED", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakePlaceholderKey123456")
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("AGENTLENS_LLM_ENDPOINT", raising=False)
+    loaded = Settings.from_env()
+    assert loaded.default_provider_config is not None
+    assert loaded.default_provider_config.provider == "gemini"
+    assert loaded.default_provider_config.endpoint == "https://generativelanguage.googleapis.com"
+    assert loaded.default_provider_config.synthetic_data_only is True
+
+
+def test_gemini_connectivity_header_and_controlled_investigation() -> None:
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_google_genai import ChatGoogleGenerativeAI
+    from agentlens_intelligence.coordinator import CoordinatorRequest, run_investigation
+
+    seen_headers: dict[str, str] = {}
+    seen_queries: list[str] = []
+
+    def gem_transport_fn(req: httpx.Request) -> httpx.Response:
+        seen_headers.update({k.lower(): v for k, v in req.headers.items()})
+        seen_queries.append(req.url.query.decode("utf-8"))
+        return httpx.Response(200, json={"name": "models/gemini-2.5-flash"})
+
+    cfg = ProviderConfig(
+        provider="gemini",
+        model="gemini-2.5-flash",
+        endpoint="https://generativelanguage.googleapis.com",
+        hosted_egress_approved=True,
+        api_key=SecretStr("AIzaControlledHeaderTestKey"),
+    )
+
+    class _FakeGem(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    valid_hyp = json.dumps({
+        "schema_version": 1,
+        "outcome": "HYPOTHESIS",
+        "observations": [{"statement": "DB down", "evidence_ids": ["ev-qual-1"], "counter_evidence_ids": []}],
+        "hypotheses": [{"statement": "DB failure", "evidence_ids": ["ev-qual-1"], "counter_evidence_ids": []}],
+        "unknowns": [],
+    })
+    abstain_rep = json.dumps({
+        "schema_version": 1,
+        "outcome": "INCONCLUSIVE",
+        "observations": [],
+        "hypotheses": [],
+        "unknowns": ["No telemetry"],
+    })
+    fake = _FakeGem(messages=iter([
+        AIMessage(content="OK"),
+        AIMessage(content="", tool_calls=[{"name": "probe_incident", "args": {}, "id": "tc_g1"}]),
+        AIMessage(content="CRITICAL ev-qual-1"),
+        AIMessage(content=valid_hyp),
+        AIMessage(content=abstain_rep),
+    ]))
+    rep = asyncio.run(
+        qualify_provider(
+            cfg,
+            model_override=fake,
+            transport=httpx.MockTransport(gem_transport_fn),
+            include_transport_probes=False,
+        )
+    )
+    assert rep.qualified is True
+    assert seen_headers.get("x-goog-api-key") == "AIzaControlledHeaderTestKey"
+    assert seen_queries == [""]
+
+    # Controlled HTTP Gemini rate-limit fallback inside run_investigation keeps reference verification intact
+    class _RateHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0") or "0"))
+            payload = json.dumps({
+                "error": {"code": 429, "message": "Rate limit exceeded", "status": "RESOURCE_EXHAUSTED"}
+            }).encode("utf-8")
+            self.send_response(429)
+            self.send_header("Retry-After", "4")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RateHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        port = server.server_address[1]
+        gw_transport = httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                json={
+                    "id": "ev-rate-1",
+                    "classification": "metadata",
+                    "content": "DB connection refused on paycore",
+                    "complete": True,
+                    "provenance": "probe:1",
+                },
+            )
+        )
+        gem_client = ChatGoogleGenerativeAI(
+            model="gemini-2.5-flash",
+            google_api_key=SecretStr("AIzaControlledRateKey"),
+            base_url=f"http://127.0.0.1:{port}",
+            max_retries=0,
+            timeout=2.0,
+            client_args={"trust_env": False},
+        )
+        coord_res = asyncio.run(
+            run_investigation(
+                CoordinatorRequest(
+                    job_id="job-gem-rate",
+                    project_id="proj-1",
+                    service_id="svc-1",
+                    lease_epoch=1,
+                    mode="single_agent",
+                ),
+                gateway_url="http://gateway/internal/v1/evidence/query",
+                gateway_secret="secret-32-chars-minimum-placeholder",
+                gateway_transport=gw_transport,
+                llm_override=gem_client,
+            )
+        )
+        assert coord_res.usage.fallback_reason == "rate_limit"
+        assert coord_res.reference_verified is True
+    finally:
+        server.shutdown()
+        server.server_close()

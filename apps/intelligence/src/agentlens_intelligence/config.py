@@ -4,10 +4,24 @@ from dataclasses import dataclass
 import os
 from pydantic import SecretStr
 
-from agentlens_intelligence.providers import ProviderConfig
+from agentlens_intelligence.providers import HOSTED_ENDPOINTS, ProviderConfig
 
 DEFAULT_MAX_BODY_BYTES = 16_384
 DEFAULT_MAX_TOKEN_LENGTH = 512
+
+
+def resolve_provider_api_key(provider: str, environ: dict[str, str] | None = None) -> str | None:
+    """Resolve provider credential cleanly without silent precedence across conflicting keys."""
+    env = os.environ if environ is None else environ
+    if provider == "openai":
+        return env.get("OPENAI_API_KEY", "").strip() or None
+    if provider == "gemini":
+        gemini_key = env.get("GEMINI_API_KEY", "").strip()
+        google_key = env.get("GOOGLE_API_KEY", "").strip()
+        if gemini_key and google_key and gemini_key != google_key:
+            raise ValueError("Conflicting GEMINI_API_KEY and GOOGLE_API_KEY values; configure only GEMINI_API_KEY")
+        return gemini_key or google_key or None
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,13 +60,12 @@ class Settings:
         default_provider_config: ProviderConfig | None = None
         llm_provider = os.environ.get("AGENTLENS_LLM_PROVIDER", "").strip().lower()
         llm_model = os.environ.get("AGENTLENS_LLM_MODEL", "").strip()
-        if llm_provider in {"ollama", "openai"} and llm_model:
-            llm_endpoint = os.environ.get(
-                "AGENTLENS_LLM_ENDPOINT",
-                "https://api.openai.com/v1" if llm_provider == "openai" else "http://127.0.0.1:11434",
-            ).strip()
+        if llm_provider in {"ollama", "openai", "gemini"} and llm_model:
+            default_endpoint = HOSTED_ENDPOINTS.get(llm_provider, "http://127.0.0.1:11434")
+            llm_endpoint = os.environ.get("AGENTLENS_LLM_ENDPOINT", default_endpoint).strip() or default_endpoint
             hosted_approved = os.environ.get("AGENTLENS_LLM_HOSTED_EGRESS_APPROVED", "false").lower() == "true"
-            api_key_val = os.environ.get("OPENAI_API_KEY", "").strip() or None
+            synthetic_only = os.environ.get("AGENTLENS_LLM_SYNTHETIC_ONLY", "true").lower() != "false"
+            api_key_val = resolve_provider_api_key(llm_provider)
             raw_classes = [c.strip() for c in os.environ.get("AGENTLENS_LLM_PERMITTED_CLASSES", "metadata").split(",") if c.strip()]
             default_provider_config = ProviderConfig(
                 provider=llm_provider,  # type: ignore[arg-type]
@@ -60,6 +73,7 @@ class Settings:
                 endpoint=llm_endpoint,
                 api_key=SecretStr(api_key_val) if api_key_val else None,
                 hosted_egress_approved=hosted_approved,
+                synthetic_data_only=synthetic_only,
                 permitted_classes=frozenset(raw_classes or ["metadata"]),  # type: ignore[arg-type]
             )
 
