@@ -62,6 +62,8 @@ public class ConnectorController {
             String targetUrl, boolean allowPrivateNetwork, boolean secretConfigured,
             boolean enabled, String lastStatus, String lastError, Instant lastCheckedAt) {}
 
+    public record PatchConnectorRequest(@NotNull Boolean enabled) {}
+
     @GetMapping("/api/v1/projects/{projectId}/connections")
     List<ConnectorView> listConnections(@PathVariable UUID projectId, Principal principal) {
         access.requireAccess(principal.getName(), projectId, ProjectRole.VIEWER);
@@ -71,21 +73,25 @@ public class ConnectorController {
                        allow_private_network, secret_ref, enabled, last_status, last_error, last_checked_at
                 FROM connector_configs WHERE project_id=? ORDER BY created_at DESC
                 """,
-                (rs, row) -> new ConnectorView(
-                        rs.getObject("id", UUID.class),
-                        rs.getObject("project_id", UUID.class),
-                        rs.getObject("service_id", UUID.class),
-                        rs.getString("environment"),
-                        rs.getString("kind"),
-                        rs.getString("name"),
-                        rs.getString("target_url"),
-                        rs.getBoolean("allow_private_network"),
-                        rs.getString("secret_ref") != null && !rs.getString("secret_ref").isBlank(),
-                        rs.getBoolean("enabled"),
-                        rs.getString("last_status"),
-                        rs.getString("last_error"),
-                        rs.getTimestamp("last_checked_at") == null ? null : rs.getTimestamp("last_checked_at").toInstant()),
+                (rs, row) -> mapView(rs),
                 projectId);
+    }
+
+    private static ConnectorView mapView(java.sql.ResultSet rs) throws java.sql.SQLException {
+        return new ConnectorView(
+                rs.getObject("id", UUID.class),
+                rs.getObject("project_id", UUID.class),
+                rs.getObject("service_id", UUID.class),
+                rs.getString("environment"),
+                rs.getString("kind"),
+                rs.getString("name"),
+                rs.getString("target_url"),
+                rs.getBoolean("allow_private_network"),
+                rs.getString("secret_ref") != null && !rs.getString("secret_ref").isBlank(),
+                rs.getBoolean("enabled"),
+                rs.getString("last_status"),
+                rs.getString("last_error"),
+                rs.getTimestamp("last_checked_at") == null ? null : rs.getTimestamp("last_checked_at").toInstant());
     }
 
     @PostMapping("/api/v1/projects/{projectId}/connections")
@@ -213,5 +219,38 @@ public class ConnectorController {
                 connectionId, projectId, serviceId, environment, kind, (String) row.get("name"),
                 targetUrl, allowPrivate, (Boolean) row.get("secretConfigured"),
                 (Boolean) row.get("enabled"), status, errorMsg, Instant.now());
+    }
+
+    @PatchMapping("/api/v1/projects/{projectId}/connections/{connectionId}")
+    ConnectorView updateConnection(
+            @PathVariable UUID projectId,
+            @PathVariable UUID connectionId,
+            @Valid @RequestBody PatchConnectorRequest req,
+            Principal principal) {
+        access.requireAccess(principal.getName(), projectId, ProjectRole.OWNER);
+        List<ConnectorView> updated = jdbc.query(
+                """
+                UPDATE connector_configs SET enabled=? WHERE project_id=? AND id=?
+                RETURNING id, project_id, service_id, environment, kind, name, target_url,
+                          allow_private_network, secret_ref, enabled, last_status, last_error, last_checked_at
+                """,
+                (rs, row) -> mapView(rs),
+                req.enabled(), projectId, connectionId);
+        if (updated.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        }
+        audit.record(projectId, principal.getName(), req.enabled() ? "CONNECTION_ENABLED" : "CONNECTION_DISABLED", connectionId);
+        return updated.getFirst();
+    }
+
+    @DeleteMapping("/api/v1/projects/{projectId}/connections/{connectionId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void deleteConnection(@PathVariable UUID projectId, @PathVariable UUID connectionId, Principal principal) {
+        access.requireAccess(principal.getName(), projectId, ProjectRole.OWNER);
+        int deleted = jdbc.update("DELETE FROM connector_configs WHERE project_id=? AND id=?", projectId, connectionId);
+        if (deleted == 0) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        }
+        audit.record(projectId, principal.getName(), "CONNECTION_DELETED", connectionId);
     }
 }

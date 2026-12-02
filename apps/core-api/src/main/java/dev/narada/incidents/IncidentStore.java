@@ -96,36 +96,65 @@ public class IncidentStore {
     }
 
     public IncidentPage list(UUID projectId, String cursor, int limit) {
+        return list(projectId, null, null, null, null, null, cursor, limit);
+    }
+
+    public IncidentPage list(
+            UUID projectId, String status, String severity, UUID serviceId,
+            String environment, String q, String cursor, int limit) {
         int pageSize = Math.clamp(limit, 1, 100);
-        List<IncidentRecord> rows;
-        if (cursor == null || cursor.isBlank()) {
-            rows = jdbc.query(
-                    """
-                    SELECT id, project_id, service_id, environment, title, fingerprint, severity, status,
-                           version, occurrence_count, first_seen, last_seen
-                    FROM incidents WHERE project_id=?
-                    ORDER BY last_seen DESC, id DESC LIMIT ?
-                    """,
-                    (rs, row) -> mapRow(rs),
-                    projectId, pageSize + 1);
-        } else {
+        StringBuilder sql = new StringBuilder(
+                """
+                SELECT id, project_id, service_id, environment, title, fingerprint, severity, status,
+                       version, occurrence_count, first_seen, last_seen
+                FROM incidents WHERE project_id=?
+                """);
+        var params = new java.util.ArrayList<Object>();
+        params.add(projectId);
+        if (status != null && !status.isBlank()) {
+            String cleanStatus = status.trim();
+            if (!List.of("OPEN", "ACKNOWLEDGED", "RESOLVED").contains(cleanStatus)) {
+                throw new IllegalArgumentException("Invalid incident status filter");
+            }
+            sql.append(" AND status=?");
+            params.add(cleanStatus);
+        }
+        if (severity != null && !severity.isBlank()) {
+            sql.append(" AND severity=?");
+            params.add(validateSeverity(severity.trim()));
+        }
+        if (serviceId != null) {
+            sql.append(" AND service_id=?");
+            params.add(serviceId);
+        }
+        if (environment != null && !environment.isBlank()) {
+            sql.append(" AND environment=?");
+            params.add(environment.trim());
+        }
+        if (q != null && !q.isBlank()) {
+            String escaped = q.trim()
+                    .replace("\\", "\\\\")
+                    .replace("%", "\\%")
+                    .replace("_", "\\_");
+            sql.append(" AND (title ILIKE ? ESCAPE '\\' OR fingerprint ILIKE ? ESCAPE '\\')");
+            String like = "%" + escaped + "%";
+            params.add(like);
+            params.add(like);
+        }
+        if (cursor != null && !cursor.isBlank()) {
             String[] parts = new String(Base64.getUrlDecoder().decode(cursor), StandardCharsets.UTF_8).split("\\|", 2);
             if (parts.length != 2) {
                 throw new IllegalArgumentException("Invalid cursor");
             }
             Instant lastSeenCursor = Instant.parse(parts[0]);
             UUID idCursor = UUID.fromString(parts[1]);
-            rows = jdbc.query(
-                    """
-                    SELECT id, project_id, service_id, environment, title, fingerprint, severity, status,
-                           version, occurrence_count, first_seen, last_seen
-                    FROM incidents
-                    WHERE project_id=? AND (last_seen, id) < (?, ?)
-                    ORDER BY last_seen DESC, id DESC LIMIT ?
-                    """,
-                    (rs, row) -> mapRow(rs),
-                    projectId, Timestamp.from(lastSeenCursor), idCursor, pageSize + 1);
+            sql.append(" AND (last_seen, id) < (?, ?)");
+            params.add(Timestamp.from(lastSeenCursor));
+            params.add(idCursor);
         }
+        sql.append(" ORDER BY last_seen DESC, id DESC LIMIT ?");
+        params.add(pageSize + 1);
+        List<IncidentRecord> rows = jdbc.query(sql.toString(), (rs, row) -> mapRow(rs), params.toArray());
         String nextCursor = null;
         if (rows.size() > pageSize) {
             IncidentRecord last = rows.get(pageSize - 1);

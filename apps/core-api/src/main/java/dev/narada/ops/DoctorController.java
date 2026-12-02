@@ -76,7 +76,8 @@ public class DoctorController {
         checks.put("config", Map.of(
                 "internalSecretConfigured", internalSecretPresent,
                 "gitAllowedRootsConfigured", gitAllowedRootsConfigured,
-                "noLlmModeSupported", true));
+                "noLlmModeSupported", true,
+                "supportedProviders", java.util.List.of("none", "ollama", "openai", "gemini")));
 
         boolean allRequiredOk = dbOk && (!rabbitEnabled || rabbitOk);
         return Map.of("healthy", allRequiredOk, "checks", checks);

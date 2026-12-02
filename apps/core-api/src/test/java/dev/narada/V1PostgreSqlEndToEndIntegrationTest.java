@@ -351,6 +351,24 @@ class V1PostgreSqlEndToEndIntegrationTest {
                 assertThat(jobStore.complete(thirdLease, "SUCCEEDED", "{\"outcome\":\"HYPOTHESIS\"}")).isTrue();
             }
 
+            // 6b. Job listing, report retrieval, and Doctor check with 4 supported providers
+            JsonNode jobList = readJson(clientA.get("/api/v1/projects/" + projectA + "/jobs?incidentId=" + incidentId + "&state=SUCCEEDED"), 200);
+            assertThat(jobList).hasSize(1);
+            assertThat(jobList.get(0).path("id").asText()).isEqualTo(jobId.toString());
+            JsonNode jobReport = readJson(clientA.get("/api/v1/projects/" + projectA + "/jobs/" + jobId + "/report"), 200);
+            assertThat(jobReport.path("outcome").asText()).isEqualTo("HYPOTHESIS");
+            JsonNode doctor = readJson(clientA.get("/api/v1/doctor"), 200);
+            assertThat(doctor.path("checks").path("postgres").path("appliedMigrations").asInt()).isGreaterThanOrEqualTo(5);
+
+            // V5 model-policy check for Gemini hosted provider (no live HTTP egress during updatePolicy)
+            JsonNode geminiPolicy = readJson(clientA.putJson("/api/v1/projects/" + projectA + "/model-policy", Map.of(
+                    "provider", "gemini",
+                    "model", "gemini-2.5-flash",
+                    "endpoint", "https://generativelanguage.googleapis.com",
+                    "hostedEgressApproved", true,
+                    "permittedClasses", List.of("metadata"))), 200);
+            assertThat(geminiPolicy.path("provider").asText()).isEqualTo("gemini");
+
             // 7. AG-UI SSE replay + Last-Event-ID reconnect filtering
             var sseFull = clientA.getWithHeader("/api/v1/projects/" + projectA + "/jobs/" + jobId + "/events", Map.of());
             assertThat(sseFull.statusCode()).isEqualTo(200);
@@ -368,6 +386,8 @@ class V1PostgreSqlEndToEndIntegrationTest {
                     "title", "PayCore health regression",
                     "assertions", List.of(Map.of("type", "HTTP_STATUS", "params", Map.of("expected", 200))))), 201);
             UUID specId = UUID.fromString(spec.path("id").asText());
+            assertThat(readJson(clientA.get("/api/v1/projects/" + projectA + "/tests/" + specId), 200).path("id").asText())
+                    .isEqualTo(specId.toString());
 
             // Must fail with 409 before human approval
             assertThat(clientA.postJson("/api/v1/projects/" + projectA + "/tests/" + specId + "/runs",
@@ -420,6 +440,34 @@ class V1PostgreSqlEndToEndIntegrationTest {
             UUID job2Id = UUID.fromString(secondJob.path("jobId").asText());
             assertThat(clientA.postJson("/api/v1/projects/" + projectA + "/jobs/" + job2Id + "/cancel", Map.of()).statusCode())
                     .isEqualTo(200);
+
+            // 10. Lifecycle completeness: membership CRUD + last-OWNER guard, incident filters, rule CRUD + eval 404, connector PATCH/DELETE
+            JsonNode membersBefore = readJson(clientA.get("/api/v1/projects/" + projectA + "/members"), 200);
+            assertThat(membersBefore).hasSize(2);
+            assertThat(clientA.delete("/api/v1/projects/" + projectA + "/members/" + ownerA).statusCode()).isEqualTo(409);
+
+            readJson(clientA.putJson("/api/v1/projects/" + projectA + "/members", Map.of(
+                    "username", ownerB,
+                    "role", "VIEWER")), 200);
+            assertThat(readJson(clientB.get("/api/v1/projects/" + projectA + "/incidents?status=OPEN&severity=CRITICAL&q=PayCore"), 200).path("items")).hasSize(1);
+            assertThat(readJson(clientB.get("/api/v1/projects/" + projectA + "/incidents?status=RESOLVED"), 200).path("items")).isEmpty();
+            assertThat(clientA.delete("/api/v1/projects/" + projectA + "/members/" + ownerB).statusCode()).isEqualTo(204);
+            assertThat(clientB.get("/api/v1/projects/" + projectA + "/incidents").statusCode()).isEqualTo(404);
+
+            JsonNode rules = readJson(clientA.get("/api/v1/projects/" + projectA + "/rules"), 200);
+            assertThat(rules).isNotEmpty();
+            UUID ruleId = UUID.fromString(rules.get(0).path("id").asText());
+            JsonNode patchedRule = readJson(clientA.patchJson("/api/v1/projects/" + projectA + "/rules/" + ruleId, Map.of("enabled", false)), 200);
+            assertThat(patchedRule.path("enabled").asBoolean()).isFalse();
+            assertThat(clientA.delete("/api/v1/projects/" + projectA + "/rules/" + ruleId).statusCode()).isEqualTo(204);
+            assertThat(clientA.postJson("/api/v1/projects/" + projectA + "/services/" + UUID.randomUUID() + "/evaluate?environment=staging", Map.of()).statusCode())
+                    .isEqualTo(404);
+
+            JsonNode connections = readJson(clientA.get("/api/v1/projects/" + projectA + "/connections"), 200);
+            UUID connId = UUID.fromString(connections.get(0).path("id").asText());
+            JsonNode disabledConn = readJson(clientA.patchJson("/api/v1/projects/" + projectA + "/connections/" + connId, Map.of("enabled", false)), 200);
+            assertThat(disabledConn.path("enabled").asBoolean()).isFalse();
+            assertThat(clientA.delete("/api/v1/projects/" + projectA + "/connections/" + connId).statusCode()).isEqualTo(204);
 
             // Logout invalidates session
             assertThat(clientA.postJson("/api/v1/logout", Map.of()).statusCode()).isEqualTo(204);
@@ -514,6 +562,14 @@ class V1PostgreSqlEndToEndIntegrationTest {
                     .header("Content-Type", "application/json")
                     .header(csrfHeader, csrfToken)
                     .PUT(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body)))
+                    .build(), HttpResponse.BodyHandlers.ofString());
+        }
+
+        HttpResponse<String> patchJson(String path, Object body) throws Exception {
+            return client.send(HttpRequest.newBuilder(URI.create(baseUrl + path))
+                    .header("Content-Type", "application/json")
+                    .header(csrfHeader, csrfToken)
+                    .method("PATCH", HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body)))
                     .build(), HttpResponse.BodyHandlers.ofString());
         }
 

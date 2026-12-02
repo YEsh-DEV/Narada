@@ -64,16 +64,36 @@ public class TestLabController {
         access.requireAccess(principal.getName(), projectId, ProjectRole.VIEWER);
         return jdbc.query(
                 "SELECT id, project_id, incident_id, title, spec_json::text, approved_by, approved_at, created_at FROM test_specs WHERE project_id=? ORDER BY created_at DESC",
-                (rs, n) -> new TestSpecView(
-                        rs.getObject("id", UUID.class),
-                        rs.getObject("project_id", UUID.class),
-                        rs.getObject("incident_id", UUID.class),
-                        rs.getString("title"),
-                        readAssertions(rs.getString(5)),
-                        rs.getString("approved_by"),
-                        rs.getTimestamp("approved_at") == null ? null : rs.getTimestamp("approved_at").toInstant(),
-                        rs.getTimestamp("created_at").toInstant()),
+                (rs, n) -> mapSpec(rs),
                 projectId);
+    }
+
+    @GetMapping("/api/v1/projects/{projectId}/tests/{specId}")
+    TestSpecView getSpec(@PathVariable UUID projectId, @PathVariable UUID specId, Principal principal) {
+        access.requireAccess(principal.getName(), projectId, ProjectRole.VIEWER);
+        return findSpec(projectId, specId);
+    }
+
+    private TestSpecView findSpec(UUID projectId, UUID specId) {
+        return jdbc.query(
+                        "SELECT id, project_id, incident_id, title, spec_json::text, approved_by, approved_at, created_at FROM test_specs WHERE project_id=? AND id=?",
+                        (rs, n) -> mapSpec(rs),
+                        projectId, specId)
+                .stream()
+                .findFirst()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+    }
+
+    private static TestSpecView mapSpec(java.sql.ResultSet rs) throws java.sql.SQLException {
+        return new TestSpecView(
+                rs.getObject("id", UUID.class),
+                rs.getObject("project_id", UUID.class),
+                rs.getObject("incident_id", UUID.class),
+                rs.getString("title"),
+                readAssertions(rs.getString(5)),
+                rs.getString("approved_by"),
+                rs.getTimestamp("approved_at") == null ? null : rs.getTimestamp("approved_at").toInstant(),
+                rs.getTimestamp("created_at").toInstant());
     }
 
     @PostMapping("/api/v1/projects/{projectId}/tests")
@@ -105,7 +125,7 @@ public class TestLabController {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND);
         }
         audit.record(projectId, principal.getName(), "TEST_SPEC_APPROVED", specId);
-        return listSpecs(projectId, principal).stream().filter(s -> s.id().equals(specId)).findFirst().orElseThrow();
+        return findSpec(projectId, specId);
     }
 
     @PostMapping("/api/v1/projects/{projectId}/tests/{specId}/runs")
@@ -116,18 +136,7 @@ public class TestLabController {
             @Valid @RequestBody RunTestRequest req,
             Principal principal) {
         access.requireAccess(principal.getName(), projectId, ProjectRole.EDITOR);
-        TestSpecView spec = jdbc.query(
-                        "SELECT id, project_id, incident_id, title, spec_json::text, approved_by, approved_at, created_at FROM test_specs WHERE project_id=? AND id=?",
-                        (rs, n) -> new TestSpecView(
-                                rs.getObject("id", UUID.class), rs.getObject("project_id", UUID.class),
-                                rs.getObject("incident_id", UUID.class), rs.getString("title"),
-                                readAssertions(rs.getString(5)), rs.getString("approved_by"),
-                                rs.getTimestamp("approved_at") == null ? null : rs.getTimestamp("approved_at").toInstant(),
-                                rs.getTimestamp("created_at").toInstant()),
-                        projectId, specId)
-                .stream()
-                .findFirst()
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+        TestSpecView spec = findSpec(projectId, specId);
         if (spec.approvedAt() == null) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Test specification must be approved before execution");
         }

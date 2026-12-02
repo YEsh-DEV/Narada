@@ -6,9 +6,11 @@ import dev.narada.registry.RegistryStore;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -56,6 +58,68 @@ public class DetectionService {
         return new RuleRecord(id, projectId, serviceId, environment, kind, 1, config == null ? Map.of() : config, true, cooldownSeconds);
     }
 
+    public List<RuleRecord> listRules(UUID projectId, UUID serviceId, String environment) {
+        StringBuilder sql = new StringBuilder(
+                "SELECT id, project_id, service_id, environment, kind, version, config_json::text, enabled, cooldown_seconds FROM rules WHERE project_id=?");
+        var params = new java.util.ArrayList<Object>();
+        params.add(projectId);
+        if (serviceId != null) {
+            sql.append(" AND service_id=?");
+            params.add(serviceId);
+        }
+        if (environment != null && !environment.isBlank()) {
+            sql.append(" AND environment=?");
+            params.add(environment.trim());
+        }
+        sql.append(" ORDER BY environment ASC, kind ASC, id ASC LIMIT 200");
+        return jdbc.query(sql.toString(), (rs, row) -> mapRule(rs), params.toArray());
+    }
+
+    @Transactional
+    public RuleRecord updateRule(
+            UUID projectId, UUID ruleId, Map<String, Object> config,
+            Boolean enabled, Integer cooldownSeconds, String actor) {
+        RuleRecord current = jdbc.query(
+                        "SELECT id, project_id, service_id, environment, kind, version, config_json::text, enabled, cooldown_seconds FROM rules WHERE project_id=? AND id=?",
+                        (rs, row) -> mapRule(rs),
+                        projectId, ruleId)
+                .stream()
+                .findFirst()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+        Map<String, Object> nextConfig = config != null ? config : current.config();
+        boolean nextEnabled = enabled != null ? enabled : current.enabled();
+        int nextCooldown = cooldownSeconds != null ? Math.clamp(cooldownSeconds, 10, 86400) : current.cooldownSeconds();
+        int nextVersion = current.version() + 1;
+        jdbc.update(
+                "UPDATE rules SET version=?, config_json=?::jsonb, enabled=?, cooldown_seconds=? WHERE project_id=? AND id=?",
+                nextVersion, JSON.writeValueAsString(nextConfig), nextEnabled, nextCooldown, projectId, ruleId);
+        audit.record(projectId, actor, "RULE_UPDATED", ruleId);
+        return new RuleRecord(current.id(), projectId, current.serviceId(), current.environment(),
+                current.kind(), nextVersion, nextConfig, nextEnabled, nextCooldown);
+    }
+
+    @Transactional
+    public void deleteRule(UUID projectId, UUID ruleId, String actor) {
+        int deleted = jdbc.update("DELETE FROM rules WHERE project_id=? AND id=?", projectId, ruleId);
+        if (deleted == 0) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        }
+        audit.record(projectId, actor, "RULE_DELETED", ruleId);
+    }
+
+    private static RuleRecord mapRule(java.sql.ResultSet rs) throws java.sql.SQLException {
+        return new RuleRecord(
+                rs.getObject("id", UUID.class),
+                rs.getObject("project_id", UUID.class),
+                rs.getObject("service_id", UUID.class),
+                rs.getString("environment"),
+                rs.getString("kind"),
+                rs.getInt("version"),
+                parseMap(rs.getString(7)),
+                rs.getBoolean("enabled"),
+                rs.getInt("cooldown_seconds"));
+    }
+
     public void recordObservation(
             UUID projectId, UUID serviceId, String environment, String sourceKind,
             String status, Double value, Map<String, Object> detail) {
@@ -77,7 +141,7 @@ public class DetectionService {
                         projectId, serviceId, environment)
                 .stream()
                 .findFirst()
-                .orElseThrow();
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
 
         List<DetectionRule.ObservationSample> samples = jdbc.query(
                 """

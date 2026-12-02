@@ -44,13 +44,38 @@ public final class JobStore {
     public record ReportRecord(UUID jobId, UUID projectId, int schemaVersion, String outcome, String reportJson, boolean referenceVerified, Instant createdAt) {}
 
     public Optional<Job> find(UUID project, UUID job) {
-        return jdbc.query("SELECT * FROM jobs WHERE project_id=? AND id=?", (rows, index) ->
-                new Job(rows.getObject("id", UUID.class), rows.getObject("project_id", UUID.class),
-                        rows.getObject("service_id", UUID.class), rows.getString("environment"),
-                        rows.getString("state"), rows.getInt("attempt"), rows.getLong("lease_epoch"),
-                        rows.getString("result"), rows.getTimestamp("created_at").toInstant(),
-                        rows.getObject("incident_id", UUID.class)), project, job)
+        return jdbc.query("SELECT * FROM jobs WHERE project_id=? AND id=?", (rows, index) -> mapJob(rows), project, job)
                 .stream().findFirst();
+    }
+
+    public List<Job> listJobs(UUID projectId, UUID incidentId, String state, int limit) {
+        int pageSize = Math.clamp(limit, 1, 100);
+        StringBuilder sql = new StringBuilder("SELECT * FROM jobs WHERE project_id=?");
+        var params = new java.util.ArrayList<Object>();
+        params.add(projectId);
+        if (incidentId != null) {
+            sql.append(" AND incident_id=?");
+            params.add(incidentId);
+        }
+        if (state != null && !state.isBlank()) {
+            String cleanState = state.trim();
+            if (!List.of("QUEUED", "RUNNING", "SUCCEEDED", "INCONCLUSIVE", "FAILED", "CANCELLED").contains(cleanState)) {
+                throw new IllegalArgumentException("Invalid job state filter");
+            }
+            sql.append(" AND state=?");
+            params.add(cleanState);
+        }
+        sql.append(" ORDER BY created_at DESC, id DESC LIMIT ?");
+        params.add(pageSize);
+        return jdbc.query(sql.toString(), (rows, index) -> mapJob(rows), params.toArray());
+    }
+
+    private static Job mapJob(java.sql.ResultSet rows) throws java.sql.SQLException {
+        return new Job(rows.getObject("id", UUID.class), rows.getObject("project_id", UUID.class),
+                rows.getObject("service_id", UUID.class), rows.getString("environment"),
+                rows.getString("state"), rows.getInt("attempt"), rows.getLong("lease_epoch"),
+                rows.getString("result"), rows.getTimestamp("created_at").toInstant(),
+                rows.getObject("incident_id", UUID.class));
     }
 
     public Optional<Pending> reserveOutbox(UUID owner) {

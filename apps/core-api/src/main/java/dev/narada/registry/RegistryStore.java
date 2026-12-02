@@ -130,33 +130,35 @@ public class RegistryStore {
     }
 
     public List<DeploymentRecord> listDeployments(UUID projectId, UUID serviceId, String environment) {
-        if (serviceId != null && environment != null) {
-            return jdbc.query(
-                    """
-                    SELECT id, project_id, service_id, environment, delivery_id, repo_id, commit_sha, provenance, observed_at
-                    FROM deployments WHERE project_id=? AND service_id=? AND environment=?
-                    ORDER BY observed_at DESC LIMIT 50
-                    """,
-                    (rs, row) -> new DeploymentRecord(
-                            rs.getObject("id", UUID.class), rs.getObject("project_id", UUID.class),
-                            rs.getObject("service_id", UUID.class), rs.getString("environment"),
-                            rs.getString("delivery_id"), rs.getString("repo_id"),
-                            rs.getString("commit_sha"), rs.getString("provenance"),
-                            rs.getTimestamp("observed_at").toInstant()),
-                    projectId, serviceId, environment);
-        }
-        return jdbc.query(
+        StringBuilder sql = new StringBuilder(
                 """
                 SELECT id, project_id, service_id, environment, delivery_id, repo_id, commit_sha, provenance, observed_at
-                FROM deployments WHERE project_id=? ORDER BY observed_at DESC LIMIT 50
-                """,
+                FROM deployments WHERE project_id=?
+                """);
+        var params = new java.util.ArrayList<Object>();
+        params.add(projectId);
+        if (serviceId != null) {
+            sql.append(" AND service_id=?");
+            params.add(serviceId);
+        }
+        if (environment != null && !environment.isBlank()) {
+            String cleanEnv = environment.trim();
+            if (!cleanEnv.matches("[A-Za-z0-9._-]+") || cleanEnv.length() > 64) {
+                throw new IllegalArgumentException("Invalid environment filter");
+            }
+            sql.append(" AND environment=?");
+            params.add(cleanEnv);
+        }
+        sql.append(" ORDER BY observed_at DESC LIMIT 50");
+        return jdbc.query(
+                sql.toString(),
                 (rs, row) -> new DeploymentRecord(
                         rs.getObject("id", UUID.class), rs.getObject("project_id", UUID.class),
                         rs.getObject("service_id", UUID.class), rs.getString("environment"),
                         rs.getString("delivery_id"), rs.getString("repo_id"),
                         rs.getString("commit_sha"), rs.getString("provenance"),
                         rs.getTimestamp("observed_at").toInstant()),
-                projectId);
+                params.toArray());
     }
 
     @Transactional

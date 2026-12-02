@@ -18,6 +18,7 @@ import java.security.Principal;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -67,8 +68,15 @@ public class ModelPolicyController {
                 : intelligenceUrl.trim().replaceFirst("/internal/v1/.*$", "/internal/v1/providers/qualify");
     }
 
+    private static final Map<String, String> HOSTED_ENDPOINTS = Map.of(
+            "openai", "https://api.openai.com/v1",
+            "gemini", "https://generativelanguage.googleapis.com");
+    private static final Map<String, String> HOSTED_PROBE_URLS = Map.of(
+            "openai", "https://api.openai.com/v1/models",
+            "gemini", "https://generativelanguage.googleapis.com/v1beta/models");
+
     public record UpdateModelPolicyRequest(
-            @NotBlank @Pattern(regexp = "none|ollama|openai") String provider,
+            @NotBlank @Pattern(regexp = "none|ollama|openai|gemini") String provider,
             @Size(max = 128) String model,
             @Size(max = 256) String endpoint,
             boolean hostedEgressApproved,
@@ -163,12 +171,13 @@ public class ModelPolicyController {
                 audit.record(projectId, actor, "MODEL_POLICY_QUALIFICATION_FAILED", projectId);
                 throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Ollama endpoint unreachable");
             }
-        } else if ("openai".equals(current.provider())) {
+        } else if (HOSTED_PROBE_URLS.containsKey(current.provider())) {
             if (!current.hostedEgressApproved()) {
                 throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Hosted egress not approved");
             }
             try {
-                SsrfSafeHttpClient.HttpResult res = httpClient.fetch("https://api.openai.com/v1/models", true, false, 4096);
+                SsrfSafeHttpClient.HttpResult res = httpClient.fetch(
+                        HOSTED_PROBE_URLS.get(current.provider()), true, false, 4096);
                 if (res.statusCode() >= 500) {
                     audit.record(projectId, actor, "MODEL_POLICY_QUALIFICATION_FAILED", projectId);
                     throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Hosted endpoint returned error");
@@ -221,9 +230,11 @@ public class ModelPolicyController {
         if ("none".equals(provider)) {
             return;
         }
-        if ("openai".equals(provider)) {
-            if (!"https://api.openai.com/v1".equals(endpoint) || !hostedApproved) {
-                throw new IllegalArgumentException("Hosted provider requires approved https://api.openai.com/v1 endpoint and egress approval");
+        String requiredOrigin = HOSTED_ENDPOINTS.get(provider);
+        if (requiredOrigin != null) {
+            if (!requiredOrigin.equals(endpoint) || !hostedApproved) {
+                throw new IllegalArgumentException(
+                        "Hosted provider " + provider + " requires approved " + requiredOrigin + " endpoint and egress approval");
             }
             return;
         }

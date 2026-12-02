@@ -34,6 +34,23 @@ public class JobController {
             String state, int attempt, long leaseEpoch, Object result, Object report,
             boolean referenceVerified, String createdAt) {}
 
+    public record ReportView(
+            UUID jobId, UUID projectId, int schemaVersion, String outcome,
+            Object report, boolean referenceVerified, String createdAt) {}
+
+    @GetMapping("/api/v1/projects/{projectId}/jobs")
+    List<JobView> listJobs(
+            @PathVariable UUID projectId,
+            @RequestParam(required = false) UUID incidentId,
+            @RequestParam(required = false) String state,
+            @RequestParam(defaultValue = "50") int limit,
+            java.security.Principal principal) {
+        access.requireAccess(principal.getName(), projectId, ProjectRole.VIEWER);
+        return jobs.listJobs(projectId, incidentId, state, limit).stream()
+                .map(job -> toJobView(job, jobs.findReport(projectId, job.id())))
+                .toList();
+    }
+
     @PostMapping("/api/v1/projects/{projectId}/incidents/{incidentId}/investigations")
     @ResponseStatus(HttpStatus.ACCEPTED)
     Map<String, Object> createInvestigation(
@@ -60,7 +77,20 @@ public class JobController {
         access.requireAccess(principal.getName(), projectId, ProjectRole.VIEWER);
         JobStore.Job job = jobs.find(projectId, jobId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
-        var report = jobs.findReport(projectId, jobId);
+        return toJobView(job, jobs.findReport(projectId, jobId));
+    }
+
+    @GetMapping("/api/v1/projects/{projectId}/jobs/{jobId}/report")
+    ReportView getJobReport(@PathVariable UUID projectId, @PathVariable UUID jobId, java.security.Principal principal) {
+        access.requireAccess(principal.getName(), projectId, ProjectRole.VIEWER);
+        JobStore.ReportRecord report = jobs.findReport(projectId, jobId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+        return new ReportView(
+                report.jobId(), report.projectId(), report.schemaVersion(), report.outcome(),
+                parseRawJson(report.reportJson()), report.referenceVerified(), report.createdAt().toString());
+    }
+
+    private static JobView toJobView(JobStore.Job job, java.util.Optional<JobStore.ReportRecord> report) {
         return new JobView(
                 job.id(), job.projectId(), job.serviceId(), job.environment(), job.incidentId(),
                 job.state(), job.attempt(), job.leaseEpoch(),

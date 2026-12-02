@@ -50,14 +50,24 @@ public class IncidentController {
             Map<String, Object> config,
             @Min(10) @Max(86400) int cooldownSeconds) {}
 
+    public record UpdateRuleRequest(
+            Map<String, Object> config,
+            Boolean enabled,
+            @Min(10) @Max(86400) Integer cooldownSeconds) {}
+
     @GetMapping("/api/v1/projects/{projectId}/incidents")
     IncidentStore.IncidentPage listIncidents(
             @PathVariable UUID projectId,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String severity,
+            @RequestParam(required = false) UUID serviceId,
+            @RequestParam(required = false) String environment,
+            @RequestParam(required = false) String q,
             @RequestParam(required = false) String cursor,
             @RequestParam(defaultValue = "50") int limit,
             Principal principal) {
         access.requireAccess(principal.getName(), projectId, ProjectRole.VIEWER);
-        return incidents.list(projectId, cursor, limit);
+        return incidents.list(projectId, status, severity, serviceId, environment, q, cursor, limit);
     }
 
     @PostMapping("/api/v1/projects/{projectId}/incidents")
@@ -91,6 +101,16 @@ public class IncidentController {
         return incidents.transitionStatus(projectId, incidentId, req.status(), req.version(), principal.getName());
     }
 
+    @GetMapping("/api/v1/projects/{projectId}/rules")
+    List<DetectionService.RuleRecord> listRules(
+            @PathVariable UUID projectId,
+            @RequestParam(required = false) UUID serviceId,
+            @RequestParam(required = false) String environment,
+            Principal principal) {
+        access.requireAccess(principal.getName(), projectId, ProjectRole.VIEWER);
+        return detection.listRules(projectId, serviceId, environment);
+    }
+
     @PostMapping("/api/v1/projects/{projectId}/rules")
     @ResponseStatus(HttpStatus.CREATED)
     DetectionService.RuleRecord createRule(
@@ -101,6 +121,23 @@ public class IncidentController {
         return detection.upsertRule(
                 projectId, req.serviceId(), req.environment(), req.kind(),
                 req.config(), req.cooldownSeconds(), principal.getName());
+    }
+
+    @PatchMapping("/api/v1/projects/{projectId}/rules/{ruleId}")
+    DetectionService.RuleRecord updateRule(
+            @PathVariable UUID projectId,
+            @PathVariable UUID ruleId,
+            @Valid @RequestBody UpdateRuleRequest req,
+            Principal principal) {
+        access.requireAccess(principal.getName(), projectId, ProjectRole.EDITOR);
+        return detection.updateRule(projectId, ruleId, req.config(), req.enabled(), req.cooldownSeconds(), principal.getName());
+    }
+
+    @DeleteMapping("/api/v1/projects/{projectId}/rules/{ruleId}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void deleteRule(@PathVariable UUID projectId, @PathVariable UUID ruleId, Principal principal) {
+        access.requireAccess(principal.getName(), projectId, ProjectRole.EDITOR);
+        detection.deleteRule(projectId, ruleId, principal.getName());
     }
 
     @PostMapping("/api/v1/projects/{projectId}/services/{serviceId}/evaluate")

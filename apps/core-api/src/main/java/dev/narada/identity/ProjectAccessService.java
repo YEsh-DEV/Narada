@@ -12,6 +12,7 @@ import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
 @Service
@@ -28,6 +29,7 @@ public class ProjectAccessService {
     public record ApiKeyRecord(UUID id, UUID projectId, String name, String keyPrefix, String scope, String createdAt, String revokedAt) {}
     public record CreatedApiKey(ApiKeyRecord metadata, String plaintextKey) {}
     public record AuthenticatedKey(UUID id, UUID projectId, String scope, String name) {}
+    public record MemberRecord(UUID projectId, String username, String role) {}
 
     public ProjectRole requireAccess(String username, UUID projectId, ProjectRole minimumRole) {
         if (username == null || username.isBlank() || projectId == null) {
@@ -107,6 +109,71 @@ public class ProjectAccessService {
                         hash)
                 .stream()
                 .findFirst();
+    }
+
+    public List<MemberRecord> listMembers(UUID projectId, String username) {
+        requireAccess(username, projectId, ProjectRole.VIEWER);
+        return jdbc.query(
+                "SELECT project_id, username, role FROM memberships WHERE project_id=? ORDER BY username ASC",
+                (rs, row) -> new MemberRecord(
+                        rs.getObject("project_id", UUID.class),
+                        rs.getString("username"),
+                        rs.getString("role")),
+                projectId);
+    }
+
+    @Transactional
+    public MemberRecord upsertMember(UUID projectId, String actorUsername, String targetUsername, String roleValue) {
+        requireAccess(actorUsername, projectId, ProjectRole.OWNER);
+        String cleanUser = targetUsername == null ? "" : targetUsername.trim();
+        ProjectRole targetRole = ProjectRole.valueOf(roleValue.trim());
+        Boolean userExists = jdbc.queryForObject(
+                "SELECT EXISTS (SELECT 1 FROM users WHERE username=? AND enabled=true)",
+                Boolean.class, cleanUser);
+        if (!Boolean.TRUE.equals(userExists)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Target user not found");
+        }
+        String existingRole = jdbc.query(
+                "SELECT role FROM memberships WHERE project_id=? AND username=? FOR UPDATE",
+                (rs, row) -> rs.getString(1),
+                projectId, cleanUser).stream().findFirst().orElse(null);
+        if ("OWNER".equals(existingRole) && targetRole != ProjectRole.OWNER && countLockedOwners(projectId) <= 1) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Project must retain at least one OWNER");
+        }
+        jdbc.update(
+                """
+                INSERT INTO memberships(project_id, username, role) VALUES (?, ?, ?)
+                ON CONFLICT (project_id, username) DO UPDATE SET role = EXCLUDED.role
+                """,
+                projectId, cleanUser, targetRole.name());
+        audit.record(projectId, actorUsername, "MEMBER_ROLE_UPSERTED", projectId);
+        return new MemberRecord(projectId, cleanUser, targetRole.name());
+    }
+
+    @Transactional
+    public void removeMember(UUID projectId, String actorUsername, String targetUsername) {
+        requireAccess(actorUsername, projectId, ProjectRole.OWNER);
+        String cleanUser = targetUsername == null ? "" : targetUsername.trim();
+        if (!cleanUser.matches("[a-zA-Z0-9._-]{1,80}")) {
+            throw new IllegalArgumentException("Invalid username");
+        }
+        String existingRole = jdbc.query(
+                "SELECT role FROM memberships WHERE project_id=? AND username=? FOR UPDATE",
+                (rs, row) -> rs.getString(1),
+                projectId, cleanUser).stream().findFirst()
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+        if ("OWNER".equals(existingRole) && countLockedOwners(projectId) <= 1) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Project must retain at least one OWNER");
+        }
+        jdbc.update("DELETE FROM memberships WHERE project_id=? AND username=?", projectId, cleanUser);
+        audit.record(projectId, actorUsername, "MEMBER_REMOVED", projectId);
+    }
+
+    private int countLockedOwners(UUID projectId) {
+        return jdbc.query(
+                "SELECT username FROM memberships WHERE project_id=? AND role='OWNER' FOR UPDATE",
+                (rs, row) -> rs.getString(1),
+                projectId).size();
     }
 
     public static String sha256Hex(String value) {

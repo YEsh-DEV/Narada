@@ -50,6 +50,9 @@ public class RegistryController {
     public record CreateApiKeyRequest(
             @NotBlank @Size(max = 120) String name,
             @NotBlank @Pattern(regexp = "INGEST|DEPLOY|READ") String scope) {}
+    public record UpsertMemberRequest(
+            @NotBlank @Size(max = 80) @Pattern(regexp = "[a-zA-Z0-9._-]+") String username,
+            @NotBlank @Pattern(regexp = "OWNER|EDITOR|VIEWER") String role) {}
 
     @GetMapping("/api/v1/projects")
     List<RegistryStore.ProjectSummary> listProjects(Principal principal) {
@@ -148,6 +151,28 @@ public class RegistryController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void revokeApiKey(@PathVariable UUID projectId, @PathVariable UUID keyId, Principal principal) {
         access.revokeApiKey(projectId, keyId, principal.getName());
+    }
+
+    @GetMapping("/api/v1/projects/{projectId}/members")
+    List<ProjectAccessService.MemberRecord> listMembers(@PathVariable UUID projectId, Principal principal) {
+        return access.listMembers(projectId, principal.getName());
+    }
+
+    @PutMapping("/api/v1/projects/{projectId}/members")
+    ProjectAccessService.MemberRecord upsertMember(
+            @PathVariable UUID projectId,
+            @Valid @RequestBody UpsertMemberRequest req,
+            Principal principal) {
+        return access.upsertMember(projectId, principal.getName(), req.username(), req.role());
+    }
+
+    @DeleteMapping("/api/v1/projects/{projectId}/members/{username}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void removeMember(
+            @PathVariable UUID projectId,
+            @PathVariable String username,
+            Principal principal) {
+        access.removeMember(projectId, principal.getName(), username);
     }
 
     @GetMapping("/api/v1/projects/{projectId}/audit")
