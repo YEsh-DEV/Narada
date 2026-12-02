@@ -45,3 +45,16 @@ run: `/tmp/agentlens-atomic-tests.log` and `/tmp/agentlens-atomic-integration.lo
 Reproduction exercise: run the integration suite and inspect the two rejecting PostgreSQL
 trigger tests in `AtomicFinalizationIntegrationTest`; removing either transactional write
 must make the rollback assertions fail.
+
+## Hardening closure: specialist grants, A2A 1.0, qualification boundaries & CI
+
+All seven findings in this review have now been addressed in code and verified against local PostgreSQL, RabbitMQ Testcontainers, multi-process backend E2E, and 8-container Compose:
+1. **Atomic finalization (HIGH):** Closed in commit `b532356` (`JobStore.finalizeInvestigation` + `AtomicFinalizationIntegrationTest` 8/8).
+2. **Specialist identity & task-scoped grants (HIGH):** Closed via `V4__specialist_grants.sql`, `SpecialistGrantService`, `SpecialistGrantController`, `ROLE_SPECIALIST` in `MachineAuthFilter` / `SecurityConfiguration`, removal of shared internal secrets from `specialist`, and `SpecialistGrantIntegrationTest` (3/3).
+3. **CI database provisioning & separated commands (MEDIUM):** Closed in `.github/workflows/ci.yml` (`postgres:18.7-bookworm` service + `-DexcludedGroups=integration,pg-integration`, separate `pg-integration`, `integration`, `intelligence`, `specialist`, `benchmark`, `verify-compose`, and `dashboard` jobs) and `Makefile`.
+4. **Genuine A2A 1.0 SDK interoperability & cancellation (MEDIUM):** Closed in `apps/intelligence/.../a2a_client.py` + `apps/specialist/.../app.py` (`a2a-sdk==1.4.0` `HTTP+JSON` `1.0` `A2ACardResolver` + `RestTransport`, terminal non-cancellation `409`, task ownership validated via Java).
+5. **Qualification transport & tool round-trip coverage (MEDIUM):** Closed in `apps/intelligence/.../qualification.py` + `test_qualification_transport.py` (`ToolMessage` multi-turn round trip, loopback `ThreadingHTTPServer` timeout/connection/malformed-JSON/bounded-retry probes, and `live` vs `deterministic_fixture` mode separation).
+6. **Lockfiles & supply chain (MEDIUM):** Closed via SHA-256 `requirements.lock` files, pinned CI Action SHAs, `.github/workflows/security.yml` (Trivy `vuln,secret,license` + CycloneDX SBOM), `docs/SUPPLY_CHAIN.md`, and `THIRD_PARTY_NOTICES.md`. Live CI Action / Trivy container scans remain to run in GitHub Actions or once `trivy` is installed locally.
+7. **Specialist resource limits:** Closed with streamed pre-parse `16384`-byte body guard (`413`), `max_active=8` (`429`), `max_retained=128`, `retention_seconds=120.0` reaper, `deadline_seconds=8.0`, and per-grant task ownership (`apps/specialist/tests/test_specialist_a2a.py`). Ephemeral in-memory task retention across restarts is documented in `docs/OPERATIONS.md`.
+
+Remaining unverified scope: live LLM qualification and live-model evaluation (`V1-F06`, `V1-F10`, `V1-F11`, `V1-F18` live portions), blocked solely by absence of local Ollama or `OPENAI_API_KEY`.

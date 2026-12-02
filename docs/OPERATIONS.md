@@ -2,7 +2,7 @@
 
 ## 1. Fresh Installation (Docker Compose)
 
-1. Copy `.env.example` to `.env` and populate strong random values for `POSTGRES_PASSWORD`, `RABBITMQ_PASSWORD`, `AGENTLENS_INTERNAL_BEARER_SECRET` (>= 32 chars), and `AGENTLENS_SPECIALIST_BEARER_SECRET` (>= 32 chars).
+1. Copy `.env.example` to `.env` and populate strong random values for `POSTGRES_PASSWORD`, `RABBITMQ_PASSWORD`, and `AGENTLENS_INTERNAL_BEARER_SECRET` (>= 32 chars). Specialist source evidence uses Java-issued ephemeral task capabilities (`V4__specialist_grants.sql`), not a static shared secret.
 2. Generate a BCrypt cost-12 hash for your bootstrap admin password and set `AGENTLENS_BOOTSTRAP_HASH`.
 3. Start the core stack:
    ```bash
@@ -32,4 +32,5 @@ Sign in and query `GET /api/v1/doctor` (or check Settings & Audit in the UI) to 
 
 ## 4. Upgrades & Rollback Limits
 
-- Flyway migrations (`V1`–`V3`) are forward-only (`apps/core-api/src/main/resources/db/migration/`). Always take a `pg_dump` backup before upgrading container tags; rolling back across a schema migration requires restoring the pre-upgrade dump.
+- Flyway migrations (`V1`–`V4`) are forward-only (`apps/core-api/src/main/resources/db/migration/`). Always take a `pg_dump` backup before upgrading container tags; rolling back across a schema migration requires restoring the pre-upgrade dump.
+- Note: Specialist task state (`apps/specialist`) is bounded in-memory (`max_active=8`, `max_retained=128`, `retention_seconds=120.0`) and does not survive specialist process restart; authoritative investigation reports and evidence live in PostgreSQL.

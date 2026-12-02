@@ -1,0 +1,63 @@
+name: Backend supply chain
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Expose hash locks to the requirements.txt analyzer
+        run: |
+          cp apps/intelligence/requirements.lock apps/intelligence/requirements.txt
+          cp apps/specialist/requirements.lock apps/specialist/requirements.txt
+      - name: Dependencies, secrets and licenses
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          version: v0.69.3
+          scan-type: fs
+          scanners: vuln,secret,license
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          timeout: 10m
+  containers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [core-api, intelligence, specialist]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build backend image locally (no publication)
+        run: docker build -t agentlens-${{ matrix.service }}:ci apps/${{ matrix.service }}
+      - name: Container vulnerability and license check
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          version: v0.69.3
+          image-ref: agentlens-${{ matrix.service }}:ci
+          scanners: vuln,license
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          timeout: 10m
+      - name: CycloneDX SBOM
+        if: always()
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
+        with:
+          version: v0.69.3
+          image-ref: agentlens-${{ matrix.service }}:ci
+          format: cyclonedx
+          output: sbom-${{ matrix.service }}.json
+          exit-code: '0'
+          timeout: 10m
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: sbom-${{ matrix.service }}
+          path: sbom-${{ matrix.service }}.json
+          if-no-files-found: error

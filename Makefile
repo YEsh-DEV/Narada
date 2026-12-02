@@ -1,4 +1,4 @@
-.PHONY: verify test-java test-pg-integration test-java-integration verify-compose test-python test-dashboard benchmark test-live-eval perf-bench demo-backend validate-capsules
+.PHONY: verify test-java test-pg-integration test-java-integration verify-compose test-python test-python-intelligence test-python-specialist test-dashboard benchmark test-live-eval perf-bench demo-backend validate-capsules
 
 MVN_REPO ?= $(CURDIR)/.m2/repository
 PY ?= $(CURDIR)/apps/intelligence/.venv/bin/python
@@ -21,9 +21,13 @@ verify-compose:
 demo-backend:
 	$(PY) tools/demo_backend.py
 
-test-python:
+test-python-intelligence:
 	PYTHONPATH=$(CURDIR)/apps/intelligence/src:$(CURDIR)/apps/specialist/src $(PYTEST) -v apps/intelligence/tests
+
+test-python-specialist:
 	PYTHONPATH=$(CURDIR)/apps/specialist/src $(PYTEST) -v apps/specialist/tests
+
+test-python: test-python-intelligence test-python-specialist
 
 test-dashboard:
 	npm --prefix apps/dashboard run build
@@ -37,3 +41,7 @@ test-live-eval:
 
 perf-bench:
 	$(PY) tools/perf_bench.py
+
+validate-capsules:
+	@if [ -z "$(CAPSULE)" ]; then echo "Usage: make validate-capsules CAPSULE=/path/to/capsule.json"; exit 2; fi
+	$(PY) tools/capsule_validate.py "$(CAPSULE)"

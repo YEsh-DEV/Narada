@@ -49,7 +49,10 @@ curl -sS -b cookies.txt -c cookies.txt http://127.0.0.1:8080/api/v1/csrf > csrf.
 - `POST /api/v1/projects/{projectId}/jobs/{jobId}/cancel` — Cooperative cancellation (`QUEUED`/`RUNNING`/`RETRY_WAIT` -> `CANCELLED`).
 - `GET /api/v1/projects/{projectId}/jobs/{jobId}/events?afterSeq=0` — SSE stream supporting `Last-Event-ID` reconnect + `SNAPSHOT`.
 - `GET /api/v1/projects/{projectId}/jobs/{jobId}/evidence` — Bounded persisted `evidence_snapshots` for a job.
-- `POST /internal/v1/evidence/query` — Internal-bearer-only Evidence Gateway verifying active `lease_epoch` and `model_policies.permitted_classes`.
+- `POST /internal/v1/evidence/query` — Coordinator-only (`ROLE_INTERNAL`) Evidence Gateway verifying active `lease_epoch` and `model_policies.permitted_classes`.
+- `POST /internal/v1/specialist-grants` & `POST /internal/v1/specialist-grants/revoke` — Coordinator-only (`ROLE_INTERNAL`) endpoints issuing/revoking short-lived (2-minute, max 16 per job epoch) SHA-256-hashed task capabilities restricted strictly to `evidence_class='source'` (`read_revision_file`) and assigned `(project_id, service_id, environment, job_id, task_id, lease_epoch, source_path)`.
+- `POST /internal/v1/specialist-grants/validate` & `POST /internal/v1/specialist-evidence/query` — Specialist-only (`ROLE_SPECIALIST`) endpoints validating task capability and querying bounded `source` snapshots without trusting caller-supplied `callerClasses`.
+- **Atomic finalization invariant (`JobStore.finalizeInvestigation`):** A worker cannot finalize a job without committing its fenced terminal state, durable row in `investigation_reports`, and terminal `RUN_FINISHED` row in `job_progress_events` inside one PostgreSQL transaction.
 
 ## 6. Test Lab, Capsules, Model Policy & Doctor
 
