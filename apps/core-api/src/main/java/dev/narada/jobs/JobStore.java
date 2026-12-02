@@ -7,6 +7,7 @@ import java.util.List;
 import org.springframework.jdbc.core.JdbcTemplate;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 import javax.sql.DataSource;
 
@@ -124,13 +125,45 @@ public final class JobStore {
     }
 
     public boolean fail(Lease lease, boolean retryable) {
+        return fail(lease, retryable, null);
+    }
+
+    public boolean fail(Lease lease, boolean retryable, String failureResultJson) {
+        if (failureResultJson != null && failureResultJson.getBytes(StandardCharsets.UTF_8).length > 32768) {
+            failureResultJson = null;
+        }
         return jdbc.update("""
                 UPDATE jobs SET state=CASE WHEN ? AND attempt<max_attempts THEN 'RETRY_WAIT' ELSE 'FAILED' END,
                   due_at=clock_timestamp()+(least(60, power(2,attempt)::integer) * interval '1 second'),
+                  result=COALESCE(?::jsonb, result),
                   lease_owner=NULL,lease_until=NULL
                 WHERE project_id=? AND id=? AND state='RUNNING' AND lease_owner=? AND lease_epoch=?
                   AND lease_until>clock_timestamp()
-                """, retryable, lease.projectId(), lease.jobId(), lease.owner(), lease.epoch()) == 1;
+                """, retryable, failureResultJson, lease.projectId(), lease.jobId(), lease.owner(), lease.epoch()) == 1;
+    }
+
+    public OptionalLong appendLeasedProgress(
+            UUID projectId, UUID jobId, long leaseEpoch, String eventType, String payloadJson) {
+        if (payloadJson == null || payloadJson.getBytes(StandardCharsets.UTF_8).length > 4096) {
+            throw new IllegalArgumentException("Progress payload exceeds 4096 byte limit");
+        }
+        List<Long> seqs = jdbc.query(
+                """
+                WITH valid_job AS (
+                    SELECT 1 FROM jobs
+                    WHERE project_id=? AND id=? AND state='RUNNING' AND lease_epoch=? AND lease_until > clock_timestamp()
+                    FOR SHARE
+                ), next_seq AS (
+                    SELECT COALESCE(MAX(seq), 0) + 1 AS s FROM job_progress_events WHERE project_id=? AND job_id=?
+                )
+                INSERT INTO job_progress_events(project_id, job_id, seq, event_type, payload_json)
+                SELECT ?, ?, next_seq.s, ?, ?::jsonb
+                FROM valid_job, next_seq
+                RETURNING seq
+                """,
+                (rs, row) -> rs.getLong(1),
+                projectId, jobId, leaseEpoch, projectId, jobId, projectId, jobId, eventType, payloadJson);
+        return seqs.isEmpty() ? OptionalLong.empty() : OptionalLong.of(seqs.getFirst());
     }
 
     /** The row locks and outbox insertion share one database statement/transaction. */
@@ -296,15 +329,21 @@ public final class JobStore {
                 try (var statement = connection.prepareStatement("""
                         INSERT INTO job_progress_events(project_id, job_id, seq, event_type, payload_json)
                         SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, 'RUN_FINISHED',
-                          jsonb_build_object('state', ?::text, 'outcome', ?::text)
+                          jsonb_build_object(
+                            'type', 'RUN_FINISHED',
+                            'threadId', ?::text,
+                            'runId', ?::text,
+                            'result', jsonb_build_object('state', ?::text, 'outcome', ?::text))
                         FROM job_progress_events WHERE project_id=? AND job_id=?
                         """)) {
                     statement.setObject(1, lease.projectId());
                     statement.setObject(2, lease.jobId());
-                    statement.setString(3, finalState);
-                    statement.setString(4, outcome);
-                    statement.setObject(5, lease.projectId());
-                    statement.setObject(6, lease.jobId());
+                    statement.setString(3, lease.projectId().toString());
+                    statement.setString(4, lease.jobId().toString());
+                    statement.setString(5, finalState);
+                    statement.setString(6, outcome);
+                    statement.setObject(7, lease.projectId());
+                    statement.setObject(8, lease.jobId());
                     statement.executeUpdate();
                 }
                 connection.commit();

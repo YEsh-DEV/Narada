@@ -8,15 +8,31 @@ import java.io.IOException;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+import tools.jackson.databind.json.JsonMapper;
 
 @RestController
 public class JobController {
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+    private static final Set<String> TERMINAL_STATES = Set.of("SUCCEEDED", "INCONCLUSIVE", "FAILED", "CANCELLED");
+    private static final Set<String> ALLOWED_LIVE_EVENTS = Set.of(
+            "RUN_STARTED",
+            "STEP_STARTED",
+            "STEP_FINISHED",
+            "TOOL_CALL_START",
+            "TOOL_CALL_ARGS",
+            "TOOL_CALL_END",
+            "TOOL_CALL_RESULT",
+            "STATE_SNAPSHOT",
+            "RUN_ERROR");
     private final JobStore jobs;
     private final IncidentStore incidents;
     private final ProjectAccessService access;
@@ -37,6 +53,27 @@ public class JobController {
     public record ReportView(
             UUID jobId, UUID projectId, int schemaVersion, String outcome,
             Object report, boolean referenceVerified, String createdAt) {}
+
+    public record LiveProgressRequest(
+            @jakarta.validation.constraints.NotNull UUID projectId,
+            @jakarta.validation.constraints.Positive long leaseEpoch,
+            @jakarta.validation.constraints.NotBlank String eventType,
+            @jakarta.validation.constraints.NotNull Map<String, Object> payload) {}
+
+    @PostMapping("/internal/v1/jobs/{jobId}/progress")
+    Map<String, Object> appendLiveProgress(
+            @PathVariable UUID jobId,
+            @jakarta.validation.Valid @RequestBody LiveProgressRequest req) {
+        if (!ALLOWED_LIVE_EVENTS.contains(req.eventType())) {
+            throw new IllegalArgumentException("Unsupported AG-UI live event type");
+        }
+        String payloadJson = JSON.writeValueAsString(req.payload());
+        OptionalLong seq = jobs.appendLeasedProgress(req.projectId(), jobId, req.leaseEpoch(), req.eventType(), payloadJson);
+        if (seq.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Job not running at supplied lease epoch");
+        }
+        return Map.of("seq", seq.getAsLong());
+    }
 
     @GetMapping("/api/v1/projects/{projectId}/jobs")
     List<JobView> listJobs(
@@ -67,7 +104,11 @@ public class JobController {
                 new JobStore.Scope(projectId, incident.serviceId(), incident.environment()),
                 incidentId,
                 requestKey);
-        jobs.appendProgress(projectId, jobId, "RUN_QUEUED", "{\"state\":\"QUEUED\"}");
+        String queuedPayload = JSON.writeValueAsString(Map.of(
+                "type", "CUSTOM",
+                "name", "RUN_QUEUED",
+                "value", Map.of("state", "QUEUED")));
+        jobs.appendProgress(projectId, jobId, "RUN_QUEUED", queuedPayload);
         audit.record(projectId, principal.getName(), "INVESTIGATION_REQUESTED", jobId);
         return Map.of("id", jobId, "jobId", jobId, "state", "QUEUED");
     }
@@ -107,7 +148,11 @@ public class JobController {
         if (!cancelled) {
             throw new ResponseStatusException(HttpStatus.CONFLICT);
         }
-        jobs.appendProgress(projectId, jobId, "RUN_CANCELLED", "{\"state\":\"CANCELLED\"}");
+        String cancelPayload = JSON.writeValueAsString(Map.of(
+                "type", "CUSTOM",
+                "name", "RUN_CANCELLED",
+                "value", Map.of("state", "CANCELLED")));
+        jobs.appendProgress(projectId, jobId, "RUN_CANCELLED", cancelPayload);
         audit.record(projectId, principal.getName(), "JOB_CANCELLED", jobId);
         return Map.of("id", jobId, "state", "CANCELLED");
     }
@@ -117,38 +162,79 @@ public class JobController {
             @PathVariable UUID projectId,
             @PathVariable UUID jobId,
             @RequestParam(defaultValue = "0") long afterSeq,
+            @RequestParam(defaultValue = "25000") long waitMs,
             @RequestHeader(value = "Last-Event-ID", required = false) String lastEventId,
             java.security.Principal principal) {
         access.requireAccess(principal.getName(), projectId, ProjectRole.VIEWER);
-        JobStore.Job job = jobs.find(projectId, jobId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
+        jobs.find(projectId, jobId).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
 
-        long cursor = afterSeq;
+        long initialCursor = afterSeq;
         if (lastEventId != null && !lastEventId.isBlank()) {
-            cursor = Math.max(cursor, Long.parseLong(lastEventId.trim()));
+            initialCursor = Math.max(initialCursor, Long.parseLong(lastEventId.trim()));
         }
+        long clampedWaitMs = Math.clamp(waitMs, 0L, 30_000L);
+        SseEmitter emitter = new SseEmitter(clampedWaitMs + 5_000L);
+        AtomicBoolean closed = new AtomicBoolean(false);
+        emitter.onCompletion(() -> closed.set(true));
+        emitter.onTimeout(() -> closed.set(true));
+        emitter.onError(err -> closed.set(true));
 
-        SseEmitter emitter = new SseEmitter(15_000L);
-        List<JobStore.ProgressEvent> events = jobs.listProgress(projectId, jobId, cursor);
-        try {
-            for (JobStore.ProgressEvent event : events) {
-                emitter.send(SseEmitter.event()
-                        .id(Long.toString(event.seq()))
-                        .name(event.eventType())
-                        .data(Map.of(
-                                "seq", event.seq(),
-                                "type", event.eventType(),
-                                "payload", parseRawJson(event.payloadJson()),
-                                "createdAt", event.createdAt().toString())));
+        final long startCursor = initialCursor;
+        Thread.ofVirtual().name("agui-sse-" + jobId).start(() -> {
+            long cursor = startCursor;
+            long deadline = System.nanoTime() + clampedWaitMs * 1_000_000L;
+            try {
+                while (!closed.get()) {
+                    List<JobStore.ProgressEvent> batch = jobs.listProgress(projectId, jobId, cursor);
+                    for (JobStore.ProgressEvent event : batch) {
+                        emitter.send(SseEmitter.event()
+                                .id(Long.toString(event.seq()))
+                                .name(event.eventType())
+                                .data(event.payloadJson(), MediaType.TEXT_PLAIN));
+                        cursor = event.seq();
+                    }
+                    JobStore.Job current = jobs.find(projectId, jobId).orElse(null);
+                    if (current == null || TERMINAL_STATES.contains(current.state())) {
+                        List<JobStore.ProgressEvent> tail = jobs.listProgress(projectId, jobId, cursor);
+                        for (JobStore.ProgressEvent event : tail) {
+                            emitter.send(SseEmitter.event()
+                                    .id(Long.toString(event.seq()))
+                                    .name(event.eventType())
+                                    .data(event.payloadJson(), MediaType.TEXT_PLAIN));
+                            cursor = event.seq();
+                        }
+                        String snapshotJson = JSON.writeValueAsString(Map.of(
+                                "type", "STATE_SNAPSHOT",
+                                "snapshot", Map.of(
+                                        "jobId", jobId.toString(),
+                                        "state", current == null ? "UNKNOWN" : current.state(),
+                                        "lastSeq", cursor)));
+                        emitter.send(SseEmitter.event().name("SNAPSHOT").data(snapshotJson, MediaType.TEXT_PLAIN));
+                        emitter.complete();
+                        return;
+                    }
+                    if (System.nanoTime() >= deadline) {
+                        String snapshotJson = JSON.writeValueAsString(Map.of(
+                                "type", "STATE_SNAPSHOT",
+                                "snapshot", Map.of(
+                                        "jobId", jobId.toString(),
+                                        "state", current.state(),
+                                        "lastSeq", cursor)));
+                        emitter.send(SseEmitter.event().name("SNAPSHOT").data(snapshotJson, MediaType.TEXT_PLAIN));
+                        emitter.complete();
+                        return;
+                    }
+                    Thread.sleep(60);
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                emitter.complete();
+            } catch (IOException | RuntimeException ex) {
+                if (!closed.get()) {
+                    emitter.completeWithError(ex);
+                }
             }
-            emitter.send(SseEmitter.event()
-                    .name("SNAPSHOT")
-                    .data(Map.of("jobId", job.id(), "state", job.state(), "lastSeq",
-                            events.isEmpty() ? cursor : events.getLast().seq())));
-            emitter.complete();
-        } catch (IOException ex) {
-            emitter.completeWithError(ex);
-        }
+        });
         return emitter;
     }
 
