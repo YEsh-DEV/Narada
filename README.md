@@ -24,8 +24,17 @@ make test-pg-integration
 # Multi-process backend E2E demo (boots isolated PostgreSQL 16.6 + specialist + intelligence + core-api)
 make demo-backend
 
+# Full Docker Compose stack E2E (PostgreSQL + RabbitMQ + Prometheus + Loki + PayCore stub + restart recovery)
+/home/yesh/Projects/agentic/apps/intelligence/.venv/bin/python tools/verify_compose_stack.py
+
 # Java real PostgreSQL + RabbitMQ Testcontainers integration test (requires Docker access)
 make test-java-integration
+
+# Deterministic backend load & crash-recovery benchmark (no LLM spend)
+make perf-bench
+
+# Live-model evaluation (opt-in; requires AGENTLENS_LLM_PROVIDER + model / API key)
+make test-live-eval
 
 # Python intelligence + specialist tests
 apps/intelligence/.venv/bin/pytest -v apps/intelligence/tests
@@ -41,6 +50,5 @@ PYTHONPATH=apps/intelligence/src:apps/specialist/src apps/intelligence/.venv/bin
 
 ## Known Limitations
 
-- Live Docker Compose startup and `G0PipelineIntegrationTest` require an active Docker daemon socket session (`docker` group permissions).
-- Live model qualification (`ollama` / `openai`) requires an operator-configured local Ollama or approved OpenAI key; without an LLM, monitoring, evidence inspection, deterministic assertions, and capsules operate normally.
-- Browser-level Playwright E2E and k6 load runs require running stack containers (`infrastructure/compose.yaml`).
+- Live model qualification (`ollama` / `openai`), live-LLM scenario demonstrations, and `make test-live-eval` require an operator-configured local Ollama daemon or approved `OPENAI_API_KEY`; without an LLM, monitoring, evidence inspection, deterministic assertions, and capsules operate normally.
+- Browser-level Playwright UI E2E was outside the backend closure sprint scope (`apps/dashboard` unit tests and `vite build` exist).
