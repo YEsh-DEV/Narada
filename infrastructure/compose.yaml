@@ -73,14 +73,15 @@ services:
       AGENTLENS_INTERNAL_BEARER_SECRET: ${AGENTLENS_INTERNAL_BEARER_SECRET:?Set AGENTLENS_INTERNAL_BEARER_SECRET}
       AGENTLENS_EVIDENCE_GATEWAY_URL: http://core-api:8080/internal/v1/evidence/query
       AGENTLENS_SPECIALIST_URL: http://specialist:8001
-      AGENTLENS_SPECIALIST_BEARER_SECRET: ${AGENTLENS_SPECIALIST_BEARER_SECRET:-}
       AGENTLENS_LLM_PROVIDER: ${AGENTLENS_LLM_PROVIDER:-}
       AGENTLENS_LLM_MODEL: ${AGENTLENS_LLM_MODEL:-}
       AGENTLENS_LLM_ENDPOINT: ${AGENTLENS_LLM_ENDPOINT:-}
       AGENTLENS_LLM_HOSTED_EGRESS_APPROVED: ${AGENTLENS_LLM_HOSTED_EGRESS_APPROVED:-false}
       AGENTLENS_LLM_PERMITTED_CLASSES: ${AGENTLENS_LLM_PERMITTED_CLASSES:-metadata,logs,source}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-    networks: [backend]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks: [backend, llm_egress]
     healthcheck:
       test: [CMD-SHELL, 'python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8000/healthz\")"']
       interval: 10s
@@ -147,6 +148,7 @@ networks:
   backend:
     internal: true
   frontend:
+  llm_egress:
 
 volumes:
   postgres-data:

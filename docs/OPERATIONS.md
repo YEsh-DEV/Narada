@@ -14,6 +14,17 @@
    ```
 4. Access the dashboard strictly over loopback `http://127.0.0.1:3000`. Use TLS termination (`COOKIE_SECURE=true`) for any non-loopback deployment.
 
+## 1A. Self-Hosted LLM Topologies (Linux & Compose)
+
+AgentLens remains completely operational without any LLM (health probes, Prometheus/Loki telemetry, incidents, deterministic assertions, and JSON capsules continue working). AI investigations stay unavailable (`make test-live-eval` exits `2`, `/internal/v1/providers/qualify` returns `503`) until explicitly configured and qualified.
+
+To prevent DNS-rebinding SSRF, `ProviderConfig` requires either `https://api.openai.com/v1` (with `AGENTLENS_LLM_HOSTED_EGRESS_APPROVED=true` and `OPENAI_API_KEY`) or an explicit private/loopback IPv4/IPv6 origin (`http://<ip>:<port>`) for Ollama. Inside `infrastructure/compose.yaml`, `postgres`, `rabbitmq`, and `specialist` stay strictly on the `internal: true` `backend` network, while `intelligence` attaches to `[backend, llm_egress]` so approved model traffic can route out without exposing `intelligence` on host ports:
+
+1. **Non-Compose host run + Host Ollama:** Set `AGENTLENS_LLM_ENDPOINT=http://127.0.0.1:11434`.
+2. **Docker Compose + Host Ollama (Linux):** Inside a container, `127.0.0.1` refers to the `intelligence` container itself — not the host. Bind Ollama to the Docker bridge IP (e.g. `OLLAMA_HOST=172.17.0.1:11434`) or host LAN IP and configure `AGENTLENS_LLM_ENDPOINT=http://172.17.0.1:11434` (still a pinned private IP).
+3. **Docker Compose + Containerized Ollama or Private LAN Server:** Attach an Ollama container on a pinned private IPv4 or set `AGENTLENS_LLM_ENDPOINT=http://<private-lan-ip>:11434` (reachable over `llm_egress`).
+4. **Docker Compose + Approved Hosted OpenAI:** Set `AGENTLENS_LLM_PROVIDER=openai`, `AGENTLENS_LLM_MODEL=gpt-4o-mini`, `AGENTLENS_LLM_HOSTED_EGRESS_APPROVED=true`, and pass `OPENAI_API_KEY` solely via runtime environment / non-committed `.env`.
+
 ## 2. Diagnostics (`Doctor`)
 
 Sign in and query `GET /api/v1/doctor` (or check Settings & Audit in the UI) to verify PostgreSQL connectivity, applied Flyway migration count, RabbitMQ reachability, intelligence `/healthz`, and presence (never values) of internal secrets and Git allowed roots.
