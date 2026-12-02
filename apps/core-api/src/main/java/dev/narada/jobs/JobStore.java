@@ -209,29 +209,85 @@ public final class JobStore {
         }
     }
 
-    /** Expiry is checked even before a replacement worker has claimed the job. */
+    /** Compatibility entry point for transport fixtures; all successful completion paths are atomic. */
     public boolean complete(Lease lease, String resultJson) throws SQLException {
         return complete(lease, "INCONCLUSIVE", resultJson);
     }
 
     public boolean complete(Lease lease, String finalState, String resultJson) throws SQLException {
+        return finalizeInvestigation(lease, finalState,
+                "SUCCEEDED".equals(finalState) ? "HYPOTHESIS" : "INCONCLUSIVE", resultJson, false);
+    }
+
+    /**
+     * The fenced terminal state, report and terminal event commit together. A duplicate or stale
+     * completion writes nothing. No external calls may execute inside this transaction.
+     */
+    public boolean finalizeInvestigation(Lease lease, String finalState, String outcome,
+                                         String resultJson, boolean referenceVerified) throws SQLException {
+        Objects.requireNonNull(lease);
         Objects.requireNonNull(resultJson);
         if (!List.of("SUCCEEDED", "INCONCLUSIVE", "FAILED").contains(finalState)) {
-            throw new IllegalArgumentException("Invalid terminal job state: " + finalState);
+            throw new IllegalArgumentException("Invalid terminal job state");
         }
-        if (resultJson.getBytes(StandardCharsets.UTF_8).length > 32768) throw new IllegalArgumentException("Result exceeds size limit");
-        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
-                UPDATE jobs SET state=?, result=?::jsonb, lease_owner=NULL, lease_until=NULL
-                WHERE project_id=? AND id=? AND state='RUNNING' AND lease_owner=?
-                AND lease_epoch=? AND lease_until > clock_timestamp()
-                """)) {
-            statement.setString(1, finalState);
-            statement.setString(2, resultJson);
-            statement.setObject(3, lease.projectId());
-            statement.setObject(4, lease.jobId());
-            statement.setObject(5, lease.owner());
-            statement.setLong(6, lease.epoch());
-            return statement.executeUpdate() == 1;
+        if (!List.of("HYPOTHESIS", "INCONCLUSIVE", "FIXTURE").contains(outcome)) {
+            throw new IllegalArgumentException("Invalid report outcome");
+        }
+        if (resultJson.getBytes(StandardCharsets.UTF_8).length > 32768) {
+            throw new IllegalArgumentException("Result exceeds size limit");
+        }
+        try (var connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                // The update locks the job against concurrent completion, cancellation and recovery.
+                try (var statement = connection.prepareStatement("""
+                        UPDATE jobs SET state=?, result=?::jsonb, lease_owner=NULL, lease_until=NULL
+                        WHERE project_id=? AND id=? AND state='RUNNING' AND lease_owner=?
+                          AND lease_epoch=? AND lease_until > clock_timestamp()
+                        """)) {
+                    statement.setString(1, finalState);
+                    statement.setString(2, resultJson);
+                    statement.setObject(3, lease.projectId());
+                    statement.setObject(4, lease.jobId());
+                    statement.setObject(5, lease.owner());
+                    statement.setLong(6, lease.epoch());
+                    if (statement.executeUpdate() != 1) {
+                        connection.rollback();
+                        return false;
+                    }
+                }
+                try (var statement = connection.prepareStatement("""
+                        INSERT INTO investigation_reports
+                          (job_id, project_id, schema_version, outcome, report_json, reference_verified)
+                        VALUES (?, ?, 1, ?, ?::jsonb, ?)
+                        """)) {
+                    statement.setObject(1, lease.jobId());
+                    statement.setObject(2, lease.projectId());
+                    statement.setString(3, outcome);
+                    statement.setString(4, resultJson);
+                    statement.setBoolean(5, referenceVerified);
+                    statement.executeUpdate();
+                }
+                try (var statement = connection.prepareStatement("""
+                        INSERT INTO job_progress_events(project_id, job_id, seq, event_type, payload_json)
+                        SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, 'RUN_FINISHED',
+                          jsonb_build_object('state', ?::text, 'outcome', ?::text)
+                        FROM job_progress_events WHERE project_id=? AND job_id=?
+                        """)) {
+                    statement.setObject(1, lease.projectId());
+                    statement.setObject(2, lease.jobId());
+                    statement.setString(3, finalState);
+                    statement.setString(4, outcome);
+                    statement.setObject(5, lease.projectId());
+                    statement.setObject(6, lease.jobId());
+                    statement.executeUpdate();
+                }
+                connection.commit();
+                return true;
+            } catch (SQLException | RuntimeException failure) {
+                try { connection.rollback(); } catch (SQLException rollback) { failure.addSuppressed(rollback); }
+                throw failure;
+            }
         }
     }
 
@@ -268,19 +324,6 @@ public final class JobStore {
                         rs.getString(3),
                         rs.getTimestamp("created_at").toInstant()),
                 projectId, jobId, afterSeq);
-    }
-
-    public void saveReport(UUID projectId, UUID jobId, int schemaVersion, String outcome, String reportJson, boolean verified) {
-        jdbc.update(
-                """
-                INSERT INTO investigation_reports(job_id, project_id, schema_version, outcome, report_json, reference_verified)
-                VALUES (?, ?, ?, ?, ?::jsonb, ?)
-                ON CONFLICT (job_id) DO UPDATE SET
-                    outcome = EXCLUDED.outcome,
-                    report_json = EXCLUDED.report_json,
-                    reference_verified = EXCLUDED.reference_verified
-                """,
-                jobId, projectId, schemaVersion, outcome, reportJson, verified);
     }
 
     public Optional<ReportRecord> findReport(UUID projectId, UUID jobId) {

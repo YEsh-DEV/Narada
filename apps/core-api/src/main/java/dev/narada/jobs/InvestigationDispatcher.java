@@ -149,23 +149,22 @@ public class InvestigationDispatcher implements SmartLifecycle {
             if (jobs.isCancelled(lease.projectId(), lease.jobId())) {
                 return true;
             }
-            boolean finalized = jobs.complete(lease, outcome.finalJobState(), outcome.resultJson());
+            boolean finalized = jobs.finalizeInvestigation(lease, outcome.finalJobState(),
+                    outcome.reportOutcome(), outcome.resultJson(), outcome.referenceVerified());
             if (finalized) {
-                jobs.saveReport(
-                        lease.projectId(), lease.jobId(), 1,
-                        outcome.reportOutcome(), outcome.resultJson(), outcome.referenceVerified());
-                appendProgressSafe(lease, "RUN_FINISHED", Map.of("state", outcome.finalJobState(), "outcome", outcome.reportOutcome()));
                 audit.record(lease.projectId(), "worker:" + workerId, "JOB_" + outcome.finalJobState(), lease.jobId());
             }
             return true;
         } catch (PythonFixtureClient.ExecutionFailure ex) {
-            jobs.fail(lease, ex.retryable());
-            appendProgressSafe(lease, "RUN_ERROR", Map.of("retryable", ex.retryable()));
+            if (jobs.fail(lease, ex.retryable())) {
+                appendProgressSafe(lease, "RUN_ERROR", Map.of("retryable", ex.retryable()));
+            }
             return true;
         } catch (Exception ex) {
             log.warn("Investigation execution error for job {}", lease.jobId(), ex);
-            jobs.fail(lease, true);
-            appendProgressSafe(lease, "RUN_ERROR", Map.of("retryable", true));
+            if (jobs.fail(lease, true)) {
+                appendProgressSafe(lease, "RUN_ERROR", Map.of("retryable", true));
+            }
             return true;
         } finally {
             renewer.cancel(false);
