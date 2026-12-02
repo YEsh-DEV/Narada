@@ -44,13 +44,15 @@ services:
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD}
       AGENTLENS_RABBIT_ENABLED: ${AGENTLENS_RABBIT_ENABLED:-true}
       AGENTLENS_INTERNAL_BEARER_SECRET: ${AGENTLENS_INTERNAL_BEARER_SECRET:?Set AGENTLENS_INTERNAL_BEARER_SECRET}
-      AGENTLENS_INTELLIGENCE_URL: http://intelligence:8000/internal/v1/coordinator/investigations
+      AGENTLENS_INTERNAL_INTELLIGENCE_URL: http://intelligence:8000/internal/v1/coordinator/investigations
       AGENTLENS_WEBHOOK_SECRET: ${AGENTLENS_WEBHOOK_SECRET:-}
       AGENTLENS_GIT_ALLOWED_ROOTS: /repos
-      AGENTLENS_BOOTSTRAP_USER: ${AGENTLENS_BOOTSTRAP_USER:-admin}
-      AGENTLENS_BOOTSTRAP_HASH: ${AGENTLENS_BOOTSTRAP_HASH:-}
+      AGENTLENS_BOOTSTRAP_USERNAME: ${AGENTLENS_BOOTSTRAP_USER:-admin}
+      AGENTLENS_BOOTSTRAP_PASSWORD_HASH: ${AGENTLENS_BOOTSTRAP_HASH:-}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       BIND_ADDRESS: 0.0.0.0
+    ports:
+      - "127.0.0.1:8080:8080"
     depends_on:
       postgres:
         condition: service_healthy
@@ -72,6 +74,12 @@ services:
       AGENTLENS_EVIDENCE_GATEWAY_URL: http://core-api:8080/internal/v1/evidence/query
       AGENTLENS_SPECIALIST_URL: http://specialist:8001
       AGENTLENS_SPECIALIST_BEARER_SECRET: ${AGENTLENS_SPECIALIST_BEARER_SECRET:-}
+      AGENTLENS_LLM_PROVIDER: ${AGENTLENS_LLM_PROVIDER:-}
+      AGENTLENS_LLM_MODEL: ${AGENTLENS_LLM_MODEL:-}
+      AGENTLENS_LLM_ENDPOINT: ${AGENTLENS_LLM_ENDPOINT:-}
+      AGENTLENS_LLM_HOSTED_EGRESS_APPROVED: ${AGENTLENS_LLM_HOSTED_EGRESS_APPROVED:-false}
+      AGENTLENS_LLM_PERMITTED_CLASSES: ${AGENTLENS_LLM_PERMITTED_CLASSES:-metadata,logs,source}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
     networks: [backend]
     healthcheck:
       test: [CMD-SHELL, 'python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8000/healthz\")"']
@@ -104,6 +112,23 @@ services:
       core-api:
         condition: service_healthy
     networks: [frontend]
+    restart: unless-stopped
+
+  paycore-stub:
+    build:
+      context: ../integrations/paycore-stub
+    profiles: [demo]
+    environment:
+      PAYCORE_FAIL_MODE: "false"
+      LOKI_URL: http://loki:3100
+    ports:
+      - "127.0.0.1:8090:8090"
+    networks: [backend, frontend]
+    healthcheck:
+      test: [CMD-SHELL, 'python -c "import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8090/metrics\")"']
+      interval: 5s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
   prometheus:
