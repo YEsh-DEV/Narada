@@ -119,7 +119,7 @@ def test_coordinator_with_sdk_a2a_fixture_and_agui_events() -> None:
         environment="staging",
         lease_epoch=1,
         incident_id="inc-10",
-        mode="multi_agent",
+        mode="deterministic",
         revision_file_path="config.yaml",
         permitted_classes=["metadata", "source"],
     )

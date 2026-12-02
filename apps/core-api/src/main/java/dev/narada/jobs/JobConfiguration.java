@@ -33,6 +33,7 @@ public class JobConfiguration {
             JobStore jobs,
             InvestigationClient client,
             AuditService audit,
+            EvidenceGateway gateway,
             @Value("${agentlens.rabbit.enabled:false}") boolean rabbitEnabled,
             @Value("${agentlens.rabbit.host:127.0.0.1}") String host,
             @Value("${agentlens.rabbit.port:5672}") int port,
@@ -41,6 +42,6 @@ public class JobConfiguration {
             @Value("${agentlens.rabbit.vhost:/}") String vhost) {
         RabbitTransport pub = rabbitEnabled ? new RabbitTransport(host, port, user, password, vhost) : null;
         RabbitTransport sub = rabbitEnabled ? new RabbitTransport(host, port, user, password, vhost) : null;
-        return new InvestigationDispatcher(jobs, client, audit, pub, sub, rabbitEnabled);
+        return new InvestigationDispatcher(jobs, client, audit, gateway, pub, sub, rabbitEnabled);
     }
 }

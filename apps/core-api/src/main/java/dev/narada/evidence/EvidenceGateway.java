@@ -1,11 +1,13 @@
 package dev.narada.evidence;
 
+import dev.narada.connectors.ConnectorDestinationPolicy;
 import dev.narada.connectors.ObservabilityQueryAdapter;
 import dev.narada.connectors.PinnedGitReader;
 import dev.narada.identity.AuditService;
 import dev.narada.identity.ProjectAccessService;
 import dev.narada.incidents.IncidentStore;
 import dev.narada.jobs.JobStore;
+import dev.narada.ops.ModelPolicyController;
 import dev.narada.registry.RegistryStore;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -14,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -40,18 +43,54 @@ public class EvidenceGateway {
     private final RegistryStore registry;
     private final ObservabilityQueryAdapter observability;
     private final PinnedGitReader gitReader;
+    private final ConnectorDestinationPolicy destinationPolicy;
     private final AuditService audit;
 
     public EvidenceGateway(
             JdbcTemplate jdbc, JobStore jobs, IncidentStore incidents, RegistryStore registry,
             ObservabilityQueryAdapter observability, PinnedGitReader gitReader, AuditService audit) {
+        this(jdbc, jobs, incidents, registry, observability, gitReader, new ConnectorDestinationPolicy(""), audit);
+    }
+
+    @Autowired
+    public EvidenceGateway(
+            JdbcTemplate jdbc, JobStore jobs, IncidentStore incidents, RegistryStore registry,
+            ObservabilityQueryAdapter observability, PinnedGitReader gitReader,
+            ConnectorDestinationPolicy destinationPolicy, AuditService audit) {
         this.jdbc = jdbc;
         this.jobs = jobs;
         this.incidents = incidents;
         this.registry = registry;
         this.observability = observability;
         this.gitReader = gitReader;
+        this.destinationPolicy = destinationPolicy == null ? new ConnectorDestinationPolicy("") : destinationPolicy;
         this.audit = audit;
+    }
+
+    public record AuthorizedModelPolicy(
+            UUID projectId,
+            String provider,
+            String model,
+            String endpoint,
+            boolean hostedEgressApproved,
+            List<String> permittedClasses,
+            String qualificationFingerprint,
+            Instant qualifiedAt) {
+        public boolean isQualified() {
+            if ("none".equals(provider)) {
+                return true;
+            }
+            if (model == null || model.isBlank() || endpoint == null || endpoint.isBlank()
+                    || qualificationFingerprint == null || qualifiedAt == null) {
+                return false;
+            }
+            if (("openai".equals(provider) || "gemini".equals(provider)) && !hostedEgressApproved) {
+                return false;
+            }
+            String expected = ModelPolicyController.computeFingerprint(
+                    provider, model, endpoint, hostedEgressApproved, permittedClasses);
+            return qualificationFingerprint.equals(expected);
+        }
     }
 
     public record EvidenceQueryRequest(
@@ -162,7 +201,8 @@ public class EvidenceGateway {
                         provenance = "prometheus:unconfigured";
                         complete = false;
                     } else {
-                        var res = observability.queryPrometheus(conn.url(), conn.allowPrivate(), conn.serviceName(), template);
+                        var res = observability.queryPrometheus(
+                                conn.url(), conn.allowPrivate(), conn.serviceName(), template, destinationPolicy);
                         rawContent = JSON.writeValueAsString(res);
                         provenance = "prometheus:" + template + ":" + conn.serviceName();
                         complete = res.ok();
@@ -178,7 +218,8 @@ public class EvidenceGateway {
                         Instant now = Instant.now();
                         int limit = args.get("limit") instanceof Number n ? n.intValue() : 20;
                         var res = observability.queryLoki(
-                                conn.url(), conn.allowPrivate(), conn.serviceName(), now.minusSeconds(900), now, limit);
+                                conn.url(), conn.allowPrivate(), conn.serviceName(),
+                                now.minusSeconds(900), now, limit, destinationPolicy);
                         rawContent = JSON.writeValueAsString(res);
                         provenance = "loki:" + conn.serviceName() + ":lines=" + res.lineCount();
                         complete = res.ok() && !res.truncated();
@@ -186,6 +227,7 @@ public class EvidenceGateway {
                 }
                 case "read_revision_file" -> {
                     String relPath = String.valueOf(args.getOrDefault("path", ""));
+                    gitReader.validateSourcePathPolicy(relPath);
                     var deps = registry.listDeployments(req.projectId(), job.serviceId(), job.environment());
                     var gitConn = findConnector(req.projectId(), job.serviceId(), job.environment(), "GIT");
                     if (deps.isEmpty() || deps.getFirst().commitSha() == null || gitConn == null) {
@@ -195,7 +237,9 @@ public class EvidenceGateway {
                     } else {
                         String sha = deps.getFirst().commitSha();
                         String repoId = deps.getFirst().repoId() == null ? "repo" : deps.getFirst().repoId();
-                        rawContent = gitReader.readFileAtCommit(gitConn.url(), sha, relPath);
+                        PinnedGitReader.GitFileRead blob = gitReader.readFileBounded(gitConn.url(), sha, relPath);
+                        rawContent = blob.content();
+                        complete = !blob.truncated();
                         long lineCount = Math.max(1, rawContent.lines().count());
                         provenance = "git:" + repoId + "@" + sha + ":" + relPath + "#L1-" + lineCount;
                     }
@@ -204,7 +248,7 @@ public class EvidenceGateway {
             }
         } catch (ResponseStatusException rse) {
             throw rse;
-        } catch (SecurityException se) {
+        } catch (IllegalArgumentException | SecurityException se) {
             audit.record(req.projectId(), "evidence-gateway", "EVIDENCE_DENIED_POLICY", req.jobId());
             throw new ResponseStatusException(HttpStatus.FORBIDDEN);
         } catch (Exception ex) {
@@ -214,6 +258,10 @@ public class EvidenceGateway {
         }
 
         String redacted = SecretRedactor.redact(rawContent);
+        boolean wasRedacted = !redacted.equals(rawContent);
+        if (wasRedacted && "source".equals(requiredClass)) {
+            audit.record(req.projectId(), "evidence-gateway", "EVIDENCE_SOURCE_REDACTED", req.jobId());
+        }
         if (redacted.length() > MAX_SNAPSHOT_CHARS) {
             redacted = redacted.substring(0, MAX_SNAPSHOT_CHARS);
             complete = false;
@@ -309,6 +357,36 @@ public class EvidenceGateway {
         } catch (RuntimeException ex) {
             return Set.of("metadata");
         }
+    }
+
+    public AuthorizedModelPolicy loadAuthorizedPolicy(UUID projectId) {
+        return jdbc.query(
+                        """
+                        SELECT project_id, provider, model, endpoint, hosted_egress_approved,
+                               permitted_classes::text, qualification_fingerprint, qualified_at
+                        FROM model_policies WHERE project_id=?
+                        """,
+                        (rs, row) -> {
+                            List<String> classes;
+                            try {
+                                classes = JSON.readValue(rs.getString(6), new TypeReference<>() {});
+                            } catch (RuntimeException ex) {
+                                classes = List.of("metadata");
+                            }
+                            return new AuthorizedModelPolicy(
+                                    rs.getObject("project_id", UUID.class),
+                                    rs.getString("provider"),
+                                    rs.getString("model"),
+                                    rs.getString("endpoint"),
+                                    rs.getBoolean("hosted_egress_approved"),
+                                    classes.stream().distinct().sorted().toList(),
+                                    rs.getString("qualification_fingerprint"),
+                                    rs.getTimestamp("qualified_at") == null ? null : rs.getTimestamp("qualified_at").toInstant());
+                        },
+                        projectId)
+                .stream()
+                .findFirst()
+                .orElse(new AuthorizedModelPolicy(projectId, "none", "", "", false, List.of("metadata"), null, null));
     }
 
     private record ConnectorTarget(String url, boolean allowPrivate, String serviceName) {}

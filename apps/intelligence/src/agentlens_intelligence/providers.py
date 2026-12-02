@@ -15,6 +15,19 @@ HOSTED_ENDPOINTS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com",
 }
 
+
+def compute_policy_fingerprint(
+    provider: str,
+    model: str,
+    endpoint: str,
+    hosted_egress_approved: bool,
+    permitted_classes: set[str] | frozenset[str] | list[str] | tuple[str, ...],
+) -> str:
+    """Canonical SHA-256 policy fingerprint matching Java ModelPolicyController.computeFingerprint."""
+    classes = sorted(set(permitted_classes or ["metadata"]))
+    canonical = f"{provider or ''}|{model or ''}|{endpoint or ''}|{str(bool(hosted_egress_approved)).lower()}|{','.join(classes)}"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
 _SECRET_REDACTION_RE = re.compile(r"(AIza[0-9A-Za-z_-]{10,}|sk-[0-9A-Za-z_-]{10,}|Bearer\s+\S+)", re.IGNORECASE)
 _RETRY_SECONDS_RE = re.compile(r"retry(?:-after|\s+in)\s+([0-9]+(?:\.[0-9]+)?)\s*s?", re.IGNORECASE)
 
@@ -92,7 +105,7 @@ def classify_provider_error(exc: BaseException) -> ProviderErrorInfo:
         return ProviderErrorInfo("invalid_credentials", False, status_code, None, detail)
     if status_code == 404 or any(token in combined_lower for token in ("model_not_found", "not_found", "unsupported model")):
         return ProviderErrorInfo("unsupported_model", False, status_code or 404, None, detail)
-    if any(token in combined_lower for token in ("validationerror", "jsondecodeerror", "invalid json", "empty response")):
+    if any(token in combined_lower for token in ("validationerror", "jsondecodeerror", "invalid json", "empty response", "no json", "json object")):
         return ProviderErrorInfo("malformed_response", False, status_code, None, detail)
     return ProviderErrorInfo("upstream_error", status_code is not None and status_code >= 500, status_code, retry_after, detail)
 
@@ -132,9 +145,13 @@ class ProviderConfig(StrictModel):
         return self
 
     def fingerprint(self) -> str:
-        document = self.model_dump(mode="json")
-        document["permitted_classes"] = sorted(self.permitted_classes)
-        return hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
+        return compute_policy_fingerprint(
+            self.provider,
+            self.model,
+            self.endpoint,
+            self.hosted_egress_approved,
+            self.permitted_classes,
+        )
 
 
 def create_model(config: ProviderConfig):

@@ -17,7 +17,15 @@ from langchain_core.tools import tool
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from agentlens_intelligence.providers import ProviderConfig, classify_provider_error, create_model
-from agentlens_intelligence.reports import Evidence, InvestigationReport, JobScope, validate_references
+from agentlens_intelligence.reports import Evidence, InvestigationReport, JobScope, StrictModel, validate_references
+
+
+class ProviderQualifyRequest(StrictModel):
+    provider: Literal["ollama", "openai", "gemini"]
+    model: str = Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$")
+    endpoint: str = Field(max_length=256)
+    hosted_egress_approved: bool = False
+    permitted_classes: list[Literal["metadata", "logs", "source"]] = Field(default_factory=lambda: ["metadata"])
 
 
 class QualificationCheckResult(BaseModel):

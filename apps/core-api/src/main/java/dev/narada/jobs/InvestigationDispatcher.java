@@ -4,6 +4,7 @@ import com.rabbitmq.client.AMQP;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.DefaultConsumer;
 import com.rabbitmq.client.Envelope;
+import dev.narada.evidence.EvidenceGateway;
 import dev.narada.identity.AuditService;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -33,6 +34,7 @@ public class InvestigationDispatcher implements SmartLifecycle {
     private final JobStore jobs;
     private final InvestigationClient client;
     private final AuditService audit;
+    private final EvidenceGateway gateway;
     private final RabbitTransport publisherTransport;
     private final RabbitTransport consumerTransport;
     private final boolean rabbitEnabled;
@@ -47,9 +49,21 @@ public class InvestigationDispatcher implements SmartLifecycle {
             RabbitTransport publisherTransport,
             RabbitTransport consumerTransport,
             boolean rabbitEnabled) {
+        this(jobs, client, audit, null, publisherTransport, consumerTransport, rabbitEnabled);
+    }
+
+    public InvestigationDispatcher(
+            JobStore jobs,
+            InvestigationClient client,
+            AuditService audit,
+            EvidenceGateway gateway,
+            RabbitTransport publisherTransport,
+            RabbitTransport consumerTransport,
+            boolean rabbitEnabled) {
         this.jobs = jobs;
         this.client = client;
         this.audit = audit;
+        this.gateway = gateway;
         this.publisherTransport = publisherTransport;
         this.consumerTransport = consumerTransport;
         this.rabbitEnabled = rabbitEnabled;
@@ -128,7 +142,11 @@ public class InvestigationDispatcher implements SmartLifecycle {
         }
 
         JobStore.Lease lease = maybeLease.get();
-        appendProgressSafe(lease, "RUN_STARTED", Map.of("attempt", job.attempt() + 1, "leaseEpoch", lease.epoch()));
+        appendProgressSafe(lease, "RUN_STARTED", Map.of(
+                "type", "RUN_STARTED",
+                "threadId", lease.projectId().toString(),
+                "runId", lease.jobId().toString(),
+                "metadata", Map.of("attempt", job.attempt() + 1, "leaseEpoch", lease.epoch())));
         ScheduledFuture<?> renewer = leaseHeartbeat.scheduleAtFixedRate(() -> {
             try {
                 if (!jobs.isCancelled(lease.projectId(), lease.jobId())) {
@@ -143,11 +161,33 @@ public class InvestigationDispatcher implements SmartLifecycle {
                 return true;
             }
             InvestigationClient.Outcome outcome = client.execute(lease, job);
-            for (InvestigationClient.ProgressStep step : outcome.progressSteps()) {
-                appendProgressSafe(lease, step.eventType(), step.payloadJson());
+            if (!outcome.streamedLive()) {
+                for (InvestigationClient.ProgressStep step : outcome.progressSteps()) {
+                    String evType = step.eventType();
+                    if ("RUN_STARTED".equals(evType) || "RUN_FINISHED".equals(evType)) {
+                        continue;
+                    }
+                    appendProgressSafe(lease, evType, step.payloadJson());
+                }
             }
-            if (jobs.isCancelled(lease.projectId(), lease.jobId())) {
+            if (jobs.isCancelled(lease.projectId(), lease.jobId()) || "CANCELLED".equals(outcome.finalJobState())) {
+                jobs.cancel(lease.projectId(), lease.jobId());
                 return true;
+            }
+            // Re-verify project authorization before finalizing so a mid-run policy switch cannot commit stale live results.
+            if (gateway != null && outcome.policyFingerprint() != null && !"none".equals(outcome.policyFingerprint())) {
+                var currentPolicy = gateway.loadAuthorizedPolicy(lease.projectId());
+                if (!currentPolicy.isQualified()
+                        || !outcome.policyFingerprint().equals(currentPolicy.qualificationFingerprint())) {
+                    audit.record(lease.projectId(), "worker:" + workerId, "MODEL_POLICY_REVOKED_MID_RUN", lease.jobId());
+                    String revokedJson = JSON.writeValueAsString(Map.of(
+                            "schema_version", 1,
+                            "ai_status", "MODEL_UNAVAILABLE",
+                            "is_ai_investigation", false,
+                            "error", "Project model policy changed or was revoked while job ran"));
+                    jobs.finalizeInvestigation(lease, "FAILED", "INCONCLUSIVE", revokedJson, false);
+                    return true;
+                }
             }
             boolean finalized = jobs.finalizeInvestigation(lease, outcome.finalJobState(),
                     outcome.reportOutcome(), outcome.resultJson(), outcome.referenceVerified());
@@ -156,14 +196,20 @@ public class InvestigationDispatcher implements SmartLifecycle {
             }
             return true;
         } catch (PythonFixtureClient.ExecutionFailure ex) {
-            if (jobs.fail(lease, ex.retryable())) {
-                appendProgressSafe(lease, "RUN_ERROR", Map.of("retryable", ex.retryable()));
+            if (jobs.fail(lease, ex.retryable(), ex.failureResultJson())) {
+                appendProgressSafe(lease, "RUN_ERROR", Map.of(
+                        "type", "RUN_ERROR",
+                        "message", ex.retryable() ? "Retryable provider error" : "Investigation execution failed",
+                        "code", ex.retryable() ? "RETRY_WAIT" : "EXECUTION_FAILED"));
             }
             return true;
         } catch (Exception ex) {
             log.warn("Investigation execution error for job {}", lease.jobId(), ex);
-            if (jobs.fail(lease, true)) {
-                appendProgressSafe(lease, "RUN_ERROR", Map.of("retryable", true));
+            if (jobs.fail(lease, true, null)) {
+                appendProgressSafe(lease, "RUN_ERROR", Map.of(
+                        "type", "RUN_ERROR",
+                        "message", "Investigation worker error",
+                        "code", "WORKER_ERROR"));
             }
             return true;
         } finally {

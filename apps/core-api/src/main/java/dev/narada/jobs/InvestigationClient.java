@@ -13,5 +13,16 @@ public interface InvestigationClient {
             String reportOutcome,
             String resultJson,
             boolean referenceVerified,
-            List<ProgressStep> progressSteps) {}
+            List<ProgressStep> progressSteps,
+            boolean streamedLive,
+            String policyFingerprint) {
+        public Outcome(
+                String finalJobState,
+                String reportOutcome,
+                String resultJson,
+                boolean referenceVerified,
+                List<ProgressStep> progressSteps) {
+            this(finalJobState, reportOutcome, resultJson, referenceVerified, progressSteps, false, null);
+        }
+    }
 }

@@ -129,6 +129,19 @@ public class ModelPolicyController {
         return loadOrDefault(projectId);
     }
 
+    public static String computeFingerprint(
+            String provider, String model, String endpoint, boolean hostedEgressApproved, List<String> permittedClasses) {
+        List<String> sorted = permittedClasses == null
+                ? List.of("metadata")
+                : permittedClasses.stream().distinct().sorted().toList();
+        return ProjectAccessService.sha256Hex(
+                (provider == null ? "" : provider)
+                        + "|" + (model == null ? "" : model)
+                        + "|" + (endpoint == null ? "" : endpoint)
+                        + "|" + hostedEgressApproved
+                        + "|" + String.join(",", sorted));
+    }
+
     @PostMapping("/api/v1/projects/{projectId}/model-policy/qualify")
     ModelPolicyView qualifyPolicy(@PathVariable UUID projectId, Principal principal) {
         access.requireAccess(principal.getName(), projectId, ProjectRole.OWNER);
@@ -136,10 +149,10 @@ public class ModelPolicyController {
         if ("none".equals(current.provider()) || current.model() == null || current.model().isBlank()) {
             throw new IllegalArgumentException("Configure a model provider before qualification");
         }
-        verifyLiveModelEndpoint(projectId, principal.getName(), current);
-        String fingerprint = ProjectAccessService.sha256Hex(
-                current.provider() + "|" + current.model() + "|" + current.endpoint() + "|"
-                        + current.hostedEgressApproved() + "|" + String.join(",", current.permittedClasses()));
+        String fingerprint = computeFingerprint(
+                current.provider(), current.model(), current.endpoint(),
+                current.hostedEgressApproved(), current.permittedClasses());
+        verifyLiveModelEndpoint(projectId, principal.getName(), current, fingerprint);
         jdbc.update(
                 "UPDATE model_policies SET qualification_fingerprint=?, qualified_at=clock_timestamp() WHERE project_id=?",
                 fingerprint, projectId);
@@ -147,7 +160,7 @@ public class ModelPolicyController {
         return loadOrDefault(projectId);
     }
 
-    private void verifyLiveModelEndpoint(UUID projectId, String actor, ModelPolicyView current) {
+    private void verifyLiveModelEndpoint(UUID projectId, String actor, ModelPolicyView current, String expectedFingerprint) {
         if ("ollama".equals(current.provider())) {
             String base = current.endpoint().endsWith("/")
                     ? current.endpoint().substring(0, current.endpoint().length() - 1)
@@ -193,13 +206,23 @@ public class ModelPolicyController {
                         .connectTimeout(Duration.ofSeconds(3))
                         .followRedirects(HttpClient.Redirect.NEVER)
                         .build();
+                String qualifyBody = JSON.writeValueAsString(Map.of(
+                        "provider", current.provider(),
+                        "model", current.model(),
+                        "endpoint", current.endpoint(),
+                        "hosted_egress_approved", current.hostedEgressApproved(),
+                        "permitted_classes", current.permittedClasses()));
                 HttpRequest req = HttpRequest.newBuilder(URI.create(qualifyUrl))
                         .timeout(Duration.ofSeconds(30))
                         .header("Authorization", "Bearer " + internalSecret)
-                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .header("Content-Type", "application/json")
+                        .POST(HttpRequest.BodyPublishers.ofString(qualifyBody))
                         .build();
                 HttpResponse<String> resp = internalHttp.send(req, HttpResponse.BodyHandlers.ofString());
-                if (resp.statusCode() != 200 || !JSON.readTree(resp.body()).path("qualified").asBoolean(false)) {
+                JsonNode doc = JSON.readTree(resp.body());
+                if (resp.statusCode() != 200
+                        || !doc.path("qualified").asBoolean(false)
+                        || !expectedFingerprint.equals(doc.path("fingerprint").asText(""))) {
                     audit.record(projectId, actor, "MODEL_POLICY_QUALIFICATION_FAILED", projectId);
                     throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Capability qualification failed");
                 }

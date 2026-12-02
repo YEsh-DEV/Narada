@@ -2,15 +2,17 @@
 
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
+from pydantic import SecretStr
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from agentlens_intelligence.auth import get_settings, require_internal_bearer
-from agentlens_intelligence.config import Settings
+from agentlens_intelligence.config import Settings, resolve_provider_api_key
 from agentlens_intelligence.coordinator import CoordinatorRequest, CoordinatorResponse, run_investigation
-from agentlens_intelligence.qualification import QualificationReport, qualify_provider
+from agentlens_intelligence.providers import ProviderConfig, compute_policy_fingerprint
+from agentlens_intelligence.qualification import ProviderQualifyRequest, QualificationReport, qualify_provider
 from agentlens_intelligence.schemas import (
     FIXTURE_LABEL,
     InvestigationFixtureRequest,
@@ -136,9 +138,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> CoordinatorResponse:
         if not cfg.internal_bearer_secret:
             raise HTTPException(status_code=503, detail="Gateway credential unavailable")
+
         effective_payload = payload
-        if payload.mode != "deterministic" and payload.provider_config is None and cfg.default_provider_config is not None:
-            effective_payload = payload.model_copy(update={"provider_config": cfg.default_provider_config})
+        if payload.mode == "deterministic":
+            if payload.provider_config is not None or payload.provider_policy is not None:
+                effective_payload = payload.model_copy(update={"provider_config": None, "provider_policy": None})
+        elif payload.provider_policy is not None:
+            pol = payload.provider_policy
+            if pol.provider == "none":
+                raise HTTPException(status_code=403, detail="Deterministic provider cannot execute live mode")
+            expected_fp = compute_policy_fingerprint(
+                pol.provider, pol.model, pol.endpoint, pol.hosted_egress_approved, pol.permitted_classes
+            )
+            if pol.qualification_fingerprint != expected_fp:
+                raise HTTPException(status_code=403, detail="Project model qualification fingerprint mismatch")
+            if payload.expected_qualification_fingerprint and payload.expected_qualification_fingerprint != expected_fp:
+                raise HTTPException(status_code=403, detail="Requested qualification fingerprint mismatch")
+            api_key = resolve_provider_api_key(pol.provider)
+            if pol.provider in {"openai", "gemini"} and not api_key:
+                raise HTTPException(status_code=503, detail=f"Missing host credential for approved provider {pol.provider}")
+            try:
+                bound_cfg = ProviderConfig(
+                    provider=pol.provider,
+                    model=pol.model,
+                    endpoint=pol.endpoint,
+                    api_key=SecretStr(api_key) if api_key else None,
+                    hosted_egress_approved=pol.hosted_egress_approved,
+                    permitted_classes=frozenset(pol.permitted_classes or ["metadata"]),
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=403, detail=f"Project model policy rejected: {exc}") from exc
+            effective_payload = payload.model_copy(
+                update={
+                    "provider_config": bound_cfg,
+                    "permitted_classes": list(pol.permitted_classes),
+                }
+            )
+        elif payload.provider_config is None:
+            # Never silently fall back to installation defaults for unapproved live requests.
+            raise HTTPException(status_code=403, detail="Live AI investigation requires qualified project provider_policy")
+
         return await run_investigation(
             effective_payload,
             gateway_url=cfg.gateway_url,
@@ -153,11 +192,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         dependencies=[Depends(require_internal_bearer)],
     )
     async def run_provider_qualification(
+        req: ProviderQualifyRequest | None = Body(default=None),
         cfg: Settings = Depends(get_settings),
     ) -> QualificationReport:
-        if cfg.default_provider_config is None:
+        if req is not None:
+            api_key = resolve_provider_api_key(req.provider)
+            if req.provider in {"openai", "gemini"} and not api_key:
+                raise HTTPException(status_code=503, detail=f"Host API key unavailable for {req.provider}")
+            try:
+                target_cfg = ProviderConfig(
+                    provider=req.provider,
+                    model=req.model,
+                    endpoint=req.endpoint,
+                    api_key=SecretStr(api_key) if api_key else None,
+                    hosted_egress_approved=req.hosted_egress_approved,
+                    permitted_classes=frozenset(req.permitted_classes or ["metadata"]),
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        elif cfg.default_provider_config is not None:
+            target_cfg = cfg.default_provider_config
+        else:
             raise HTTPException(status_code=503, detail="No live LLM provider configured")
-        rep = await qualify_provider(cfg.default_provider_config)
+        rep = await qualify_provider(target_cfg)
         if not rep.qualified:
             raise HTTPException(status_code=503, detail=rep.model_dump(mode="json"))
         return rep
