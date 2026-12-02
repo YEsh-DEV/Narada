@@ -1,5 +1,6 @@
 package dev.narada.evidence;
 
+import dev.narada.connectors.PinnedGitReader;
 import dev.narada.identity.AuditService;
 import dev.narada.identity.ProjectAccessService;
 import jakarta.validation.constraints.NotNull;
@@ -11,6 +12,7 @@ import java.util.Base64;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -24,11 +26,18 @@ public final class SpecialistGrantService {
     private static final SecureRandom RANDOM = new SecureRandom();
     private final JdbcTemplate jdbc;
     private final AuditService audit;
+    private final PinnedGitReader gitReader;
     private final TransactionTemplate transaction;
 
     public SpecialistGrantService(JdbcTemplate jdbc, AuditService audit) {
+        this(jdbc, audit, new PinnedGitReader(""));
+    }
+
+    @Autowired
+    public SpecialistGrantService(JdbcTemplate jdbc, AuditService audit, PinnedGitReader gitReader) {
         this.jdbc = jdbc;
         this.audit = audit;
+        this.gitReader = gitReader;
         this.transaction = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
     }
 
@@ -42,10 +51,11 @@ public final class SpecialistGrantService {
                         long leaseEpoch, String path, Instant expiresAt) {}
 
     public IssuedGrant issue(IssueRequest request) {
-        if (request.path() == null || !request.path().matches("[A-Za-z0-9._/-]{1,200}")
-                || request.path().startsWith("/") || java.util.Arrays.asList(request.path().split("/")).contains("..")) {
+        try {
+            gitReader.validateSourcePathPolicy(request.path());
+        } catch (IllegalArgumentException | SecurityException ex) {
             audit.record(null, "internal-intelligence", "SPECIALIST_GRANT_DENIED", request.taskId());
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid source path");
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Source path denied by policy");
         }
         try {
             return transaction.execute(status -> {

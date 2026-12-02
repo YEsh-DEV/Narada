@@ -29,19 +29,21 @@ public class ConnectorController {
     private final ProjectAccessService access;
     private final AuditService audit;
     private final SsrfSafeHttpClient http;
+    private final ConnectorDestinationPolicy destinationPolicy;
     private final ObservabilityQueryAdapter observability;
     private final PinnedGitReader gitReader;
     private final DetectionService detection;
 
     public ConnectorController(
             JdbcTemplate jdbc, RegistryStore registry, ProjectAccessService access, AuditService audit,
-            SsrfSafeHttpClient http, ObservabilityQueryAdapter observability,
-            PinnedGitReader gitReader, DetectionService detection) {
+            SsrfSafeHttpClient http, ConnectorDestinationPolicy destinationPolicy,
+            ObservabilityQueryAdapter observability, PinnedGitReader gitReader, DetectionService detection) {
         this.jdbc = jdbc;
         this.registry = registry;
         this.access = access;
         this.audit = audit;
         this.http = http;
+        this.destinationPolicy = destinationPolicy;
         this.observability = observability;
         this.gitReader = gitReader;
         this.detection = detection;
@@ -103,15 +105,13 @@ public class ConnectorController {
         access.requireAccess(principal.getName(), projectId, ProjectRole.OWNER);
         registry.requireServiceExists(projectId, req.serviceId(), req.environment());
         if (!"GIT".equals(req.kind())) {
-            java.net.URI uri = SsrfSafeHttpClient.validateUri(req.targetUrl());
             try {
-                for (java.net.InetAddress addr : java.net.InetAddress.getAllByName(uri.getHost())) {
-                    if (SsrfSafeHttpClient.isBlockedAddress(addr, req.allowPrivateNetwork())) {
-                        throw new IllegalArgumentException("Blocked connector destination IP class");
-                    }
-                }
+                destinationPolicy.verifyDestination(req.targetUrl(), req.allowPrivateNetwork(), java.net.InetAddress::getAllByName);
             } catch (java.net.UnknownHostException ex) {
                 throw new IllegalArgumentException("Unresolvable connector host");
+            } catch (SecurityException ex) {
+                audit.record(projectId, principal.getName(), "CONNECTION_DENIED_POLICY", req.serviceId());
+                throw ex;
             }
         }
         UUID id = UUID.randomUUID();
@@ -176,7 +176,9 @@ public class ConnectorController {
         try {
             switch (kind) {
                 case "HEALTH_HTTP" -> {
-                    SsrfSafeHttpClient.HttpResult res = http.fetch(targetUrl, false, allowPrivate, 4096);
+                    destinationPolicy.verifyDestination(targetUrl, allowPrivate, java.net.InetAddress::getAllByName);
+                    SsrfSafeHttpClient.HttpResult res = http.fetch(
+                            targetUrl, false, allowPrivate, 4096, java.net.InetAddress::getAllByName, destinationPolicy);
                     boolean healthy = res.statusCode() >= 200 && res.statusCode() < 400;
                     status = healthy ? "HEALTHY" : "UNHEALTHY";
                     if (!healthy) errorMsg = "HTTP " + res.statusCode();
@@ -185,13 +187,15 @@ public class ConnectorController {
                     detection.evaluateService(projectId, serviceId, environment, principal.getName());
                 }
                 case "PROMETHEUS" -> {
-                    var res = observability.queryPrometheus(targetUrl, allowPrivate, serviceName, "up");
+                    destinationPolicy.verifyDestination(targetUrl, allowPrivate, java.net.InetAddress::getAllByName);
+                    var res = observability.queryPrometheus(targetUrl, allowPrivate, serviceName, "up", destinationPolicy);
                     status = res.ok() ? "HEALTHY" : "UNHEALTHY";
                     if (!res.ok()) errorMsg = res.rawExcerpt();
                 }
                 case "LOKI" -> {
+                    destinationPolicy.verifyDestination(targetUrl, allowPrivate, java.net.InetAddress::getAllByName);
                     Instant now = Instant.now();
-                    var res = observability.queryLoki(targetUrl, allowPrivate, serviceName, now.minusSeconds(300), now, 5);
+                    var res = observability.queryLoki(targetUrl, allowPrivate, serviceName, now.minusSeconds(300), now, 5, destinationPolicy);
                     status = res.ok() ? "HEALTHY" : "UNHEALTHY";
                     if (!res.ok()) errorMsg = "Loki query failed";
                 }

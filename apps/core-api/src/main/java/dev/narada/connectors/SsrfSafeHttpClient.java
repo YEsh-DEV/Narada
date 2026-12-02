@@ -38,7 +38,7 @@ public class SsrfSafeHttpClient {
     private static final int DEFAULT_MAX_BYTES = 65_536;
 
     public HttpResult fetch(String rawUrl, boolean headOnly, boolean allowPrivateNetwork, int maxBytes) throws IOException {
-        return fetch(rawUrl, headOnly, allowPrivateNetwork, maxBytes, InetAddress::getAllByName);
+        return fetch(rawUrl, headOnly, allowPrivateNetwork, maxBytes, InetAddress::getAllByName, null);
     }
 
     public HttpResult fetch(
@@ -47,6 +47,16 @@ public class SsrfSafeHttpClient {
             boolean allowPrivateNetwork,
             int maxBytes,
             HostResolver baseResolver) throws IOException {
+        return fetch(rawUrl, headOnly, allowPrivateNetwork, maxBytes, baseResolver, null);
+    }
+
+    public HttpResult fetch(
+            String rawUrl,
+            boolean headOnly,
+            boolean allowPrivateNetwork,
+            int maxBytes,
+            HostResolver baseResolver,
+            ConnectorDestinationPolicy destinationPolicy) throws IOException {
         URI uri = validateUri(rawUrl);
         int cap = Math.clamp(maxBytes <= 0 ? DEFAULT_MAX_BYTES : maxBytes, 256, 262_144);
 
@@ -60,6 +70,13 @@ public class SsrfSafeHttpClient {
                 for (InetAddress address : addresses) {
                     if (isBlockedAddress(address, allowPrivateNetwork)) {
                         throw new UnknownHostException("Blocked destination IP class");
+                    }
+                }
+                if (destinationPolicy != null) {
+                    try {
+                        destinationPolicy.verifyResolvedAddresses(uri, allowPrivateNetwork, addresses);
+                    } catch (RuntimeException ex) {
+                        throw new UnknownHostException(ex.getMessage());
                     }
                 }
                 return addresses;

@@ -10,6 +10,7 @@ public final class SecretRedactor {
             Pattern.compile("ghp_[A-Za-z0-9]{20,}"),
             Pattern.compile("github_pat_[A-Za-z0-9_]{20,}"),
             Pattern.compile("sk-[A-Za-z0-9_-]{16,}"),
+            Pattern.compile("AIza[0-9A-Za-z_-]{20,}"),
             Pattern.compile("al_[A-Za-z0-9_-]{16,}"),
             Pattern.compile("(?i)bearer\\s+[A-Za-z0-9._~+/-]+=*"),
             Pattern.compile("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+"),

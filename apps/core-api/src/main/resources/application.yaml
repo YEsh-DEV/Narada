@@ -39,7 +39,16 @@ agentlens:
     username: ${RABBITMQ_USER:narada}
     password: ${RABBITMQ_PASSWORD:}
     vhost: ${RABBITMQ_VHOST:/}
+  probes:
+    enabled: ${AGENTLENS_PROBES_ENABLED:true}
+    interval-ms: ${AGENTLENS_PROBES_INTERVAL_MS:30000}
   git:
     allowed-roots: ${AGENTLENS_GIT_ALLOWED_ROOTS:}
+    allowed-path-prefixes: ${AGENTLENS_GIT_ALLOWED_PATH_PREFIXES:}
+  connectors:
+    allowed-private-targets: ${AGENTLENS_CONNECTORS_ALLOWED_PRIVATE_TARGETS:}
+  detection:
+    max-observation-age-seconds: ${AGENTLENS_DETECTION_MAX_OBSERVATION_AGE_SECONDS:300}
+    max-prometheus-sample-age-seconds: ${AGENTLENS_DETECTION_MAX_PROMETHEUS_AGE_SECONDS:120}
   webhook:
     hmac-secret: ${AGENTLENS_WEBHOOK_SECRET:}

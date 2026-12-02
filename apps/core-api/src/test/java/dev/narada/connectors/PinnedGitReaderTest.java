@@ -49,4 +49,39 @@ class PinnedGitReaderTest {
         assertThat(p.waitFor()).as("git %s output: %s", String.join(" ", args), out).isZero();
         return out;
     }
+
+    @Test
+    void deniesSensitiveFilesBinaryBlobsAndDetectsBoundedOverflow(@org.junit.jupiter.api.io.TempDir Path tmp) throws Exception {
+        Path repo = tmp.resolve("paycore-policy");
+        java.nio.file.Files.createDirectories(repo.resolve("nested"));
+        java.nio.file.Files.createDirectories(repo.resolve("certs"));
+        java.nio.file.Files.createDirectories(repo.resolve("src"));
+        java.nio.file.Files.writeString(repo.resolve(".env"), "SECRET=1\n");
+        java.nio.file.Files.writeString(repo.resolve("nested/.env.production"), "TOKEN=abc\n");
+        java.nio.file.Files.writeString(repo.resolve("credentials.json"), "{\"k\":\"v\"}\n");
+        java.nio.file.Files.writeString(repo.resolve("certs/server.key"), "PRIVATE KEY\n");
+        java.nio.file.Files.writeString(repo.resolve("src/large.py"), "x = 'a'\n".repeat(3000));
+        java.nio.file.Files.write(repo.resolve("src/bin.txt"), new byte[] {'a', 0, 'b'});
+
+        git(repo, "init");
+        git(repo, "config", "user.email", "test@agentlens.local");
+        git(repo, "config", "user.name", "Test");
+        git(repo, "add", ".env", "nested/.env.production", "credentials.json", "certs/server.key", "src/large.py", "src/bin.txt");
+        git(repo, "commit", "-m", "policy fixtures");
+        String sha = git(repo, "rev-parse", "HEAD").trim();
+
+        PinnedGitReader reader = new PinnedGitReader(tmp.toString(), "src/", ".py,.yaml,.txt");
+        for (String denied : List.of(".env", "nested/.env.production", "credentials.json", "certs/server.key", ".git/config", "README.md")) {
+            assertThatThrownBy(() -> reader.readFileBounded(repo.toString(), sha, denied))
+                    .as("Expected policy denial for %s", denied)
+                    .isInstanceOf(SecurityException.class);
+        }
+
+        assertThatThrownBy(() -> reader.readFileBounded(repo.toString(), sha, "src/bin.txt"))
+                .isInstanceOf(SecurityException.class);
+
+        PinnedGitReader.GitFileRead large = reader.readFileBounded(repo.toString(), sha, "src/large.py");
+        assertThat(large.truncated()).isTrue();
+        assertThat(large.content().length()).isLessThanOrEqualTo(PinnedGitReader.MAX_BYTES);
+    }
 }
