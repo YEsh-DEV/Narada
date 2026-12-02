@@ -89,11 +89,10 @@ public class PinnedGitReader {
     }
 
     private static String runGit(Path repo, int maxBytes, String... args) throws IOException, InterruptedException {
-        String[] cmd = new String[args.length + 3];
-        cmd[0] = "git";
-        cmd[1] = "-C";
-        cmd[2] = repo.toString();
-        System.arraycopy(args, 0, cmd, 3, args.length);
+        String[] prefix = { "git", "-c", "safe.directory=" + repo, "-c", "core.hooksPath=/dev/null", "-C", repo.toString() };
+        String[] cmd = new String[prefix.length + args.length];
+        System.arraycopy(prefix, 0, cmd, 0, prefix.length);
+        System.arraycopy(args, 0, cmd, prefix.length, args.length);
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
         Process process = pb.start();

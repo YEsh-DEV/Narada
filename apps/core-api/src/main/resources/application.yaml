@@ -31,7 +31,7 @@ server:
 agentlens:
   internal:
     bearer-secret: ${AGENTLENS_INTERNAL_BEARER_SECRET:}
-    intelligence-url: ${AGENTLENS_INTELLIGENCE_URL:http://127.0.0.1:8000/internal/v1/investigations}
+    intelligence-url: ${AGENTLENS_INTERNAL_INTELLIGENCE_URL:${AGENTLENS_INTELLIGENCE_URL:http://127.0.0.1:8000/internal/v1/investigations}}
   rabbit:
     enabled: ${AGENTLENS_RABBIT_ENABLED:false}
     host: ${RABBITMQ_HOST:127.0.0.1}

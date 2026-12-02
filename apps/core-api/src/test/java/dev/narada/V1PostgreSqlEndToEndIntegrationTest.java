@@ -182,6 +182,16 @@ class V1PostgreSqlEndToEndIntegrationTest {
                 "events", List.of(Map.of("tool", "refund", "status", "TIMEOUT", "token", "sk-canarysecret1234567890abcdef"))));
         assertThat(runRes.statusCode()).isIn(200, 201, 202);
 
+        // Create scoped DEPLOY key: allowed on /api/v1/deployments, DENIED (403) on /api/v1/webhooks/alerts and /api/v1/agent-runs
+        JsonNode deployKeyRes = readJson(clientA.postJson("/api/v1/projects/" + projectA + "/api-keys",
+                Map.of("name", "ci-deploy", "scope", "DEPLOY")), 201);
+        UUID deployKeyId = UUID.fromString(deployKeyRes.path("metadata").path("id").asText());
+        String rawDeployKey = deployKeyRes.path("plaintextKey").asText();
+        assertThat(clientA.bearerPost("/api/v1/webhooks/alerts", rawDeployKey, Map.of()).statusCode()).isEqualTo(403);
+        assertThat(clientA.bearerPost("/api/v1/agent-runs", rawDeployKey, Map.of()).statusCode()).isEqualTo(403);
+        assertThat(clientA.bearerPost("/api/v1/deployments", rawApiKey, Map.of()).statusCode()).isEqualTo(403);
+        assertThat(clientA.delete("/api/v1/projects/" + projectA + "/api-keys/" + deployKeyId).statusCode()).isIn(200, 204);
+
         assertThat(clientA.delete("/api/v1/projects/" + projectA + "/api-keys/" + keyId).statusCode()).isIn(200, 204);
         assertThat(clientA.bearerPost("/api/v1/webhooks/alerts", rawApiKey, Map.of()).statusCode()).isEqualTo(401);
 

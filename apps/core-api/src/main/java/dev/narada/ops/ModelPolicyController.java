@@ -11,11 +11,17 @@ import jakarta.validation.constraints.Size;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.security.Principal;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
@@ -32,16 +38,33 @@ public class ModelPolicyController {
     private final ProjectAccessService access;
     private final AuditService audit;
     private final SsrfSafeHttpClient httpClient;
+    private final String qualifyUrl;
+    private final String internalSecret;
 
     public ModelPolicyController(
             JdbcTemplate jdbc,
             ProjectAccessService access,
             AuditService audit,
             SsrfSafeHttpClient httpClient) {
+        this(jdbc, access, audit, httpClient, "", "");
+    }
+
+    @Autowired
+    public ModelPolicyController(
+            JdbcTemplate jdbc,
+            ProjectAccessService access,
+            AuditService audit,
+            SsrfSafeHttpClient httpClient,
+            @Value("${agentlens.internal.intelligence-url:}") String intelligenceUrl,
+            @Value("${agentlens.internal.bearer-secret:}") String internalSecret) {
         this.jdbc = jdbc;
         this.access = access;
         this.audit = audit;
         this.httpClient = httpClient;
+        this.internalSecret = internalSecret == null ? "" : internalSecret.trim();
+        this.qualifyUrl = (intelligenceUrl == null || intelligenceUrl.isBlank())
+                ? ""
+                : intelligenceUrl.trim().replaceFirst("/internal/v1/.*$", "/internal/v1/providers/qualify");
     }
 
     public record UpdateModelPolicyRequest(
@@ -153,6 +176,33 @@ public class ModelPolicyController {
             } catch (IOException ex) {
                 audit.record(projectId, actor, "MODEL_POLICY_QUALIFICATION_FAILED", projectId);
                 throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Hosted endpoint unreachable");
+            }
+        }
+        if (!qualifyUrl.isEmpty() && !internalSecret.isEmpty()) {
+            try {
+                HttpClient internalHttp = HttpClient.newBuilder()
+                        .connectTimeout(Duration.ofSeconds(3))
+                        .followRedirects(HttpClient.Redirect.NEVER)
+                        .build();
+                HttpRequest req = HttpRequest.newBuilder(URI.create(qualifyUrl))
+                        .timeout(Duration.ofSeconds(30))
+                        .header("Authorization", "Bearer " + internalSecret)
+                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .build();
+                HttpResponse<String> resp = internalHttp.send(req, HttpResponse.BodyHandlers.ofString());
+                if (resp.statusCode() != 200 || !JSON.readTree(resp.body()).path("qualified").asBoolean(false)) {
+                    audit.record(projectId, actor, "MODEL_POLICY_QUALIFICATION_FAILED", projectId);
+                    throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Capability qualification failed");
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Capability qualification interrupted");
+            } catch (IOException | RuntimeException ex) {
+                if (ex instanceof ResponseStatusException rse) {
+                    throw rse;
+                }
+                audit.record(projectId, actor, "MODEL_POLICY_QUALIFICATION_FAILED", projectId);
+                throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Intelligence qualification service unavailable");
             }
         }
     }

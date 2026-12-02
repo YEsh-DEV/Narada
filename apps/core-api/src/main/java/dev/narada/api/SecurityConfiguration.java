@@ -46,8 +46,8 @@ public class SecurityConfiguration {
         return http.authorizeHttpRequests(auth -> auth
                         .requestMatchers("/api/v1/csrf", "/api/v1/login", "/healthz").permitAll()
                         .requestMatchers("/internal/v1/**").hasRole("INTERNAL")
-                        .requestMatchers("/api/v1/webhooks/**", "/api/v1/deployments", "/api/v1/agent-runs")
-                        .hasAnyRole("MACHINE_INGEST", "MACHINE_DEPLOY")
+                        .requestMatchers("/api/v1/webhooks/**", "/api/v1/agent-runs").hasRole("MACHINE_INGEST")
+                        .requestMatchers("/api/v1/deployments").hasRole("MACHINE_DEPLOY")
                         .requestMatchers("/api/v1/**").authenticated()
                         .anyRequest().denyAll())
                 .csrf(csrf -> csrf
